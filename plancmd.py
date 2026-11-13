@@ -73,20 +73,24 @@ class Context:
             raise click.ClickException("Spec root is not a directory: " + str(self.root))
         repo_branch = repo_branch or "stable"
         self.urls = repo_urls(cli, repo_base, release, arches, repo_branch, side_tag)
-        mock_urls = {url for arch in arches for url in mock_buildroot_urls(release, arch)}
         self.say("Loading repository metadata")
         jobs_list = [(arch, url) for arch, urls in self.urls.items() for url in urls]
         with ThreadPoolExecutor(max_workers=min(4, len(jobs_list))) as pool:
-            loaded = list(pool.map(lambda item: P.load_repo(item[1], CACHE, refresh), jobs_list))
+            loaded = list(pool.map(lambda item: _load_repo_tolerant(item[1], CACHE, refresh), jobs_list))
         by_arch = defaultdict(list)
-        for (arch, url), repo in zip(jobs_list, loaded):
+        for (arch, url), (repo, err) in zip(jobs_list, loaded):
+            if err is not None:
+                if url == self.urls[arch][0]:
+                    raise err
+                self.say("repo unreachable, dropped from resolution: %s (%s)" % (url, err))
+                continue
             repo.base = len(self.urls[arch]) > 1 and url == self.urls[arch][0]
-            repo.mock = url in mock_urls
             by_arch[arch].append(repo)
         self.repos = {arch: P.merge_repos(items) for arch, items in by_arch.items()}
         self.buildroot = buildroot_base(self.urls, self.repos, buildroot_group(), refresh)
         self.tmp = tempfile.TemporaryDirectory(prefix="orbscli-plan-")
-        self.tool = P.Tooling(cli, self.root, cli._distro_macro_loads(self.root, Path(self.tmp.name)), CACHE)
+        self.tool = P.Tooling(cli, self.root, cli._distro_macro_loads(self.root, Path(self.tmp.name)), CACHE,
+                              lua_dir=cli._distro_lua_dir(self.root, Path(self.tmp.name)))
         self.names = P.list_spec_names(self.root)
         self.say("Scanning %d specs" % len(self.names))
         light = S.scan_all(self.root, self.names, arches, jobs, self.tool.loads)
@@ -132,18 +136,11 @@ def buildroot_base(urls, repos, group, refresh=False):
     return base
 
 
-def mock_buildroot_urls(release, arch):
-    """Repos the mock buildroot already has. These satisfy BuildRequires.
-
-    They are not Oreon publications, so a matching EVR here does not mean the spec
-    was already built for this release.
-    """
-    if release != "oreon-11-rp1" or arch not in ("x86_64", "aarch64"):
-        return []
-    return [
-        "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/%s/os" % arch,
-        "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/%s" % arch,
-    ]
+def _load_repo_tolerant(url, cache_dir, refresh):
+    try:
+        return P.load_repo(url, cache_dir, refresh), None
+    except Exception as e:
+        return None, e
 
 
 def repo_urls(cli, repo_base, release, arches, repo_branch, side_tag):
@@ -151,7 +148,7 @@ def repo_urls(cli, repo_base, release, arches, repo_branch, side_tag):
     tags = [repo_branch or "stable"]
     if side_tag:
         tags += cli._side_tag_repo_dirs(side_tag)
-    return {arch: [cli._repo_url(repo_base, release, tag, arch) for tag in tags] + mock_buildroot_urls(release, arch)
+    return {arch: [cli._repo_url(repo_base, release, tag, arch) for tag in tags]
             for arch in arches}
 
 
@@ -180,7 +177,7 @@ def common(func):
                      show_default=True, help="Base repo branch resolved against together with the side tag."),
         click.option("--include-stable", is_flag=True, expose_value=False, callback=_include_stable,
                      help="Same as --repo-branch stable."),
-        click.option("--side-tag", "side_tag", envvar="ORBSCLI_SIDE_TAG", default="feat/start-fresh-final-bootstrap",
+        click.option("--side-tag", "side_tag", envvar="ORBSCLI_SIDE_TAG", default="",
                      show_default=True, help="Side tag repo resolved against together with the base branch."),
         click.option("--jobs", type=int, default=8, show_default=True),
         click.option("--refresh", is_flag=True, help="Ignore cached repository metadata."),
@@ -336,12 +333,13 @@ def bumped_names(specs, repos, arches, names):
     return [name for name in names if published_order(specs, repos, arches, name) == 1]
 
 
-def chain_mismatch(specs, repos, arches, names, chain_names, requested=()):
+def chain_mismatch(specs, repos, arches, names, chain_names, requested=(), stale_noted=()):
     """Bumped specs missing from the chain, and chain entries that are already published at their EVR or newer."""
     chain = set(name for name in chain_names if name in specs)
     bumped = set(bumped_names(specs, repos, arches, names))
     missing = sorted(bumped - chain)
-    stale = sorted(name for name in chain - set(requested) if published_order(specs, repos, arches, name) == 0)
+    stale = sorted(name for name in chain - set(requested)
+                   if published_order(specs, repos, arches, name) == 0 and name not in stale_noted)
     return missing, stale
 
 
@@ -409,7 +407,9 @@ def register(cli_group, cli):
             if kw.get("drop_side_tag_built"):
                 in_chain += sorted(dropped)
             missing, stale = chain_mismatch(ctx.specs, ctx.repos, ctx.arches, ctx.names,
-                                            in_chain + [P.show(n) for n in plan.blocked], requested)
+                                            in_chain + [P.show(n) for n in plan.blocked], requested,
+                                            stale_noted={n for n, note in plan.notes.items()
+                                                         if "spec changed after the last published build" in note})
             if missing or stale:
                 raise click.ClickException(
                     "Self-check failed: local EVR newer than published but not in the chain: %s; "

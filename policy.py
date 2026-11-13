@@ -10,6 +10,7 @@ why reads a chain log and drops the lines that look like errors but are not.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -798,6 +799,216 @@ def commit_manual(
     commit_plans(repo, plans, assume_yes=assume_yes, kind="commit")
 
 
+_MOD_ACTION = {
+    "buildrequires": "modify BuildRequires section",
+    "requires": "modify Requires section",
+    "provides": "modify Provides section",
+    "obsoletes": "modify Obsoletes section",
+    "conflicts": "modify Conflicts section",
+    "source": "modify Source section",
+    "patch": "modify Patch section",
+    "version": "modify Version section",
+    "prep": "modify %prep section",
+    "build": "modify %build section",
+    "install": "modify %install section",
+    "check": "modify %check section",
+    "files": "modify %files section",
+    "changelog": "modify %changelog section",
+    "description": "modify %description section",
+    "package": "modify %package section",
+    "bcond": "modify bcond section",
+    "globals": "modify %global section",
+    "scriptlet": "modify scriptlet section",
+    "header": "modify the header",
+}
+_UNKNOWN_ACTION = "modification to this spec, see diff"
+_SECTION_PREFIX = (
+    ("%generate_buildrequires", "buildrequires"),
+    ("%changelog", "changelog"),
+    ("%description", "description"),
+    ("%pretrans", "scriptlet"),
+    ("%posttrans", "scriptlet"),
+    ("%preun", "scriptlet"),
+    ("%postun", "scriptlet"),
+    ("%trigger", "scriptlet"),
+    ("%package", "package"),
+    ("%install", "install"),
+    ("%prep", "prep"),
+    ("%build", "build"),
+    ("%check", "check"),
+    ("%files", "files"),
+    ("%pre", "scriptlet"),
+    ("%post", "scriptlet"),
+    ("%bcond", "bcond"),
+)
+
+
+def _classify_token(line: str) -> str | None:
+    text = line.strip()
+    if not text or text.startswith("#") or text.startswith(("%if", "%endif", "%else", "%elif")):
+        return None
+    for prefix, category in _SECTION_PREFIX:
+        if text.startswith(prefix):
+            return category
+    if text.startswith("%global"):
+        parts = text.split()
+        name = parts[1] if len(parts) > 1 else ""
+        if name.startswith("source") and "hash" in text:
+            return "source"
+        if name in ("version", "release"):
+            return "version"
+        return "globals"
+    matched = re.match(
+        r"(BuildRequires|Requires(?:\([^)]*\))?|Recommends|Suggests|Supplements|Enhances|"
+        r"Provides|Obsoletes|Conflicts|Source\d*|Patch\d*|Version|Release|Epoch)\s*:",
+        text,
+    )
+    if matched:
+        tag = matched.group(1)
+        if tag == "BuildRequires":
+            return "buildrequires"
+        if tag in ("Provides",):
+            return "provides"
+        if tag == "Obsoletes":
+            return "obsoletes"
+        if tag == "Conflicts":
+            return "conflicts"
+        if tag.startswith("Source"):
+            return "source"
+        if tag.startswith("Patch"):
+            return "patch"
+        if tag in ("Version", "Release", "Epoch"):
+            return "version"
+        return "requires"
+    if re.match(r"[A-Za-z][A-Za-z0-9_.-]*\s*:", text):
+        return "header"
+    return None
+
+
+def _line_category(lines: list[str], index: int) -> str:
+    for cursor in range(index, -1, -1):
+        category = _classify_token(lines[cursor])
+        if category:
+            return category
+    return "header"
+
+
+def _diff_categories(old: str, new: str) -> set[str]:
+    old_lines = old.splitlines()
+    new_lines = new.splitlines()
+    found = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=old_lines, b=new_lines).get_opcodes():
+        if tag in ("delete", "replace"):
+            for index in range(i1, i2):
+                found.add(_line_category(old_lines, index))
+        if tag in ("insert", "replace"):
+            for index in range(j1, j2):
+                found.add(_line_category(new_lines, index))
+    return found
+
+
+def _unstaged_paths(repo: Path) -> list[tuple[str, str]]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise click.ClickException((proc.stderr or "git status failed").strip())
+    records = proc.stdout.split("\0")
+    found = []
+    index = 0
+    while index < len(records):
+        record = records[index]
+        if not record:
+            index += 1
+            continue
+        status = record[:2]
+        path = record[3:]
+        index += 1
+        if status[:1] in "RC":
+            path = records[index]
+            index += 1
+        if status == "??":
+            found.append(("A", path))
+        elif len(status) > 1 and status[1] in "MD":
+            found.append((status[1], path))
+    return found
+
+
+def _git_show(repo: Path, path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", "HEAD:%s" % path],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _modification_action(repo: Path, spec_rel: str, paths: list[str]) -> str:
+    others = [path for path in paths if path != spec_rel]
+    categories = set()
+    if spec_rel in paths:
+        old = _git_show(repo, spec_rel) or ""
+        new = (repo / spec_rel).read_text(encoding="utf-8", errors="replace") if (repo / spec_rel).is_file() else ""
+        if old != new:
+            categories |= _diff_categories(old, new)
+    patches = [path for path in others if path.endswith((".patch", ".diff"))]
+    if others and len(patches) != len(others):
+        return _UNKNOWN_ACTION
+    if patches:
+        categories.add("patch")
+    if len(categories) == 1:
+        return _MOD_ACTION[next(iter(categories))]
+    return _UNKNOWN_ACTION
+
+
+def _subject_for_package(repo: Path, rel: str, name: str, items: list[tuple[str, str]]) -> str:
+    spec_rel = "%s/%s/%s.spec" % (rel, name, name)
+    paths = [path for _status, path in items]
+    in_head = _git_show(repo, spec_rel) is not None
+    in_work = (repo / spec_rel).is_file()
+    if not in_head and in_work:
+        return "%s: add this spec" % name
+    if in_head and not in_work:
+        return "%s: delete this spec" % name
+    return "%s: %s" % (name, _modification_action(repo, spec_rel, paths))
+
+
+def commit_unstaged(
+    assume_yes: bool = False,
+    release: str | None = None,
+    repo: Path | None = None,
+) -> None:
+    """One commit per unstaged package, with a subject from what the diff actually is."""
+    repo = _bump_repo(repo or repo_root())
+    if repo is None:
+        raise click.ClickException("not a git repo")
+    grouped: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    leftover = []
+    for status, path in _unstaged_paths(repo):
+        touched = packages_touched([path])
+        if not touched:
+            leftover.append(path)
+            continue
+        rel, name = touched[0]
+        if release and rel != release:
+            continue
+        grouped.setdefault((rel, name), []).append((status, path))
+    plans = []
+    for (rel, name), items in sorted(grouped.items()):
+        plans.append((_subject_for_package(repo, rel, name, items), [path for _status, path in items]))
+    if leftover:
+        click.echo("left out files that are not a package", err=True)
+        for path in leftover:
+            click.echo("  %s" % path, err=True)
+    if not plans:
+        raise click.ClickException("nothing unstaged to commit")
+    commit_plans(repo, plans, assume_yes=assume_yes, kind="commit")
+
+
 def commit_saved(repo: Path | None = None, assume_yes: bool = False) -> None:
     repo = repo or repo_root()
     git_root = _bump_repo(repo)
@@ -1175,13 +1386,20 @@ def register(cli) -> None:
     @click.option("-p", "--package", default=None, help="Package directory to commit. Default is the name in the subject.")
     @click.option("--release", default=None, help="Release directory when that package is dirty in more than one.")
     @click.option("--yes", "assume_yes", is_flag=True, default=False, help="Commit without asking.")
-    def cmd_commit(message, package, release, assume_yes):
+    @click.option("--unstaged", is_flag=True, default=False, help="Commit each unstaged package on its own. The subject comes from whether the spec was added, deleted, or which section changed.")
+    def cmd_commit(message, package, release, assume_yes, unstaged):
         """Commit one dirty package, or a bump batch you said no to earlier.
 
         A manual fix is one package. Pass -m 'libsolv: own the python files'
         and the dirty files in that package directory are what gets committed.
         With no -m and no --package, this commits a saved bump batch.
+        --unstaged walks the unstaged tree and makes one commit per package.
         """
+        if unstaged and (message or package):
+            raise click.UsageError("--unstaged does not take -m or --package")
+        if unstaged:
+            commit_unstaged(assume_yes=assume_yes, release=release)
+            return
         if message or package:
             commit_manual(message, package=package, release=release, assume_yes=assume_yes)
             return

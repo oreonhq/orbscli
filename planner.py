@@ -22,6 +22,7 @@ import sys
 import shlex
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
@@ -675,33 +676,72 @@ class Spec:
 class Tooling:
     """rpmspec access shared by index building and bcond retries."""
 
-    def __init__(self, cli, root, loads, cache_dir):
+    def __init__(self, cli, root, loads, cache_dir, lua_dir=None):
         self.cli = cli
         self.root = Path(root)
         self.loads = list(loads)
         self.macro_index = {}
         self.brs_of = None
         self.cache_dir = Path(cache_dir)
+        self.lua_dir = Path(lua_dir) if lua_dir else None
+        self._lua_cache = {}
+        self._lua_lock = threading.Lock()
         self.tmp = tempfile.gettempdir()
+
+    def lua_fixed(self, path):
+        """Rewrite a macro file copy so lua requires resolve from the lua dir."""
+        if not self.lua_dir:
+            return path
+        with self._lua_lock:
+            hit = self._lua_cache.get(path)
+            if hit is not None:
+                return hit
+            src = Path(path)
+            try:
+                text = src.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                result = path
+            else:
+                result = path
+                if "require" in text:
+                    rewritten = text
+                    for name in ("oreon.srpm.python", "oreon.srpm.fonts", "oreon.srpm.forge",
+                                 "oreon.srpm._forge_util", "oreon.common", "oreon.rpm.pyproject_getopt"):
+                        module = self.lua_dir / (name.replace(".", "/") + ".lua")
+                        if not module.is_file():
+                            continue
+                        rewritten = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
+                                           'dofile("%s")' % module, rewritten)
+                    if rewritten != text:
+                        out = self.lua_dir / "macros"
+                        out.mkdir(parents=True, exist_ok=True)
+                        dest = out / src.name
+                        tmp = dest.parent / (dest.name + ".%d.tmp" % threading.get_ident())
+                        tmp.write_text(rewritten, encoding="utf-8")
+                        os.replace(tmp, dest)
+                        result = str(dest)
+            self._lua_cache[path] = result
+            return result
 
     def command(self, arch, spec, extra=()):
         command = ["rpmspec", *self.cli._rpmspec_distro_args(), *self.cli._rpmspec_target_args(arch),
                    "--define", "dist .or11", "--define", "_tmppath " + self.tmp,
                    "--define", "_sourcedir " + str(Path(spec).parent), *extra]
         for load in self.loads:
-            command += ["--load", load]
+            command += ["--load", self.lua_fixed(load)]
         if self.brs_of is not None:
             seen = set(self.loads)
             for item in self.brs_of(Path(spec).parent.name):
                 for path in self.macro_index.get(item, ()):
                     if path not in seen:
                         seen.add(path)
-                        command += ["--load", path]
+                        command += ["--load", self.lua_fixed(path)]
         return command
 
     def run(self, arch, spec, args, extra=()):
         result = subprocess.run([*self.command(arch, spec, extra), *args, str(spec)],
-                                capture_output=True, text=True, timeout=180)
+                                capture_output=True, text=True, timeout=180,
+                                cwd=str(self.lua_dir) if self.lua_dir else None)
         if result.returncode:
             lines = [line for line in result.stderr.splitlines() if line.strip()]
             raise PlanError((lines[-1] if lines else "rpmspec failed")[:300])
@@ -1436,7 +1476,7 @@ class Planner:
     def _commit_ts(self, name):
         try:
             result = subprocess.run(
-                ["git", "-C", str(self.tool.root), "log", "-1", "--format=%ct", "--", name],
+                ["git", "-C", str(self.tool.root), "log", "-1", "--no-merges", "--format=%ct", "--", name],
                 capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.SubprocessError):
             return None

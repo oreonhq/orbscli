@@ -640,7 +640,7 @@ def _lang2rpm_rpms_for_kind(kind: str) -> list[str]:
     return {
         "rust": ["rust2rpm"],
         "go": ["go2rpm"],
-        "python": ["pyp2spec", "pyp2rpm"],
+        "python": ["pyp2spec"],
         "ruby": ["rubygem-gem2rpm"],
         "perl": ["cpanspec"],
         "r": ["R2spec"],
@@ -667,8 +667,6 @@ def _lang2rpm_all_bins() -> list[str]:
         for name in _lang2rpm_bins(kind):
             if name not in seen:
                 seen.append(name)
-    if "nvchecker" not in seen:
-        seen.append("nvchecker")
     return seen
 
 
@@ -728,28 +726,25 @@ def _dnf_repoquery_names(names: list[str]) -> list[str]:
 def _dnf_install_host(pkgs: list[str]) -> bool:
     if not pkgs:
         return True
-    click.echo("dnf install %s" % " ".join(pkgs), err=True)
-    args = ["install", "-y", *pkgs]
-    proc = _dnf_run(args, ask_pass=False)
-    if proc.returncode != 0 and os.geteuid() != 0 and sys.stdin.isatty():
-        click.echo("sudo needs a password, retrying", err=True)
-        proc = _dnf_run(args, ask_pass=True)
-    return proc.returncode == 0
-
-
-def _pip_install_nvchecker() -> None:
-    localbin = str(Path.home() / ".local" / "bin")
-    path = os.environ.get("PATH", "")
-    if localbin not in path.split(os.pathsep):
-        os.environ["PATH"] = localbin + os.pathsep + path
-    if shutil.which("nvchecker"):
-        return
-    click.echo("pip install nvchecker", err=True)
-    proc = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--user", "nvchecker[pypi]"],
-    )
-    if proc.returncode != 0 or shutil.which("nvchecker") is None:
-        raise click.ClickException("nvchecker install failed")
+    present = set(_dnf_repoquery_names(pkgs))
+    installable = [name for name in pkgs if name in present]
+    missing = [name for name in pkgs if name not in present]
+    if missing:
+        click.echo("not in the repos: %s" % " ".join(missing), err=True)
+    if not installable:
+        return False
+    click.echo("dnf install %s" % " ".join(installable), err=True)
+    if os.geteuid() != 0 and sys.stdin.isatty():
+        ask = [False, True]
+    else:
+        ask = [False]
+    for ask_pass in ask:
+        if ask_pass:
+            click.echo("sudo needs a password, retrying", err=True)
+        proc = _dnf_run(["install", "-y", *installable], ask_pass=ask_pass)
+        if proc.returncode == 0:
+            return True
+    return False
 
 
 def _lang2rpm_ensure_kind(kind: str) -> bool:
@@ -787,11 +782,23 @@ def _lang2rpm_ensure_host_tools() -> None:
             if rpm not in want_rpms:
                 want_rpms.append(rpm)
     if want_rpms:
-        click.echo("installing translators for %s" % " ".join(missing_kinds), err=True)
-        if not _dnf_install_host(want_rpms):
-            raise click.ClickException(
-                "dnf install failed for %s" % " ".join(want_rpms)
-            )
+        present = set(_dnf_repoquery_names(want_rpms))
+        installable = [name for name in want_rpms if name in present]
+        absent = [name for name in want_rpms if name not in present]
+        if absent:
+            click.echo("not in the repos: %s" % " ".join(absent), err=True)
+        install_kinds = [
+            kind
+            for kind in missing_kinds
+            if any(name in present for name in _lang2rpm_rpms_for_kind(kind))
+        ]
+        if installable:
+            click.echo("installing translators for %s" % " ".join(install_kinds), err=True)
+            if not _dnf_install_host(installable):
+                raise click.ClickException(
+                    "dnf install failed for %s" % " ".join(installable)
+                )
+        missing_kinds = install_kinds
     leftover = [
         kind
         for kind in missing_kinds
@@ -801,7 +808,6 @@ def _lang2rpm_ensure_host_tools() -> None:
         raise click.ClickException(
             "translators still missing after dnf install: %s" % " ".join(leftover)
         )
-    _pip_install_nvchecker()
 
 
 def _lang2rpm_upstream_name(kind: str, pkg: str, text: str) -> str | None:
@@ -3786,7 +3792,8 @@ def _distro_macro_loads(spec_root: Path, tmp: Path) -> list[str]:
     for relpath in (
         "perl-srpm-macros/macros.perl-srpm",
         "perl/macros.perl",
-        "python-rpm-macros/macros.python-srpm",
+        "python-srpm-macros/macros.python-srpm",
+        "python-rpm-macros/macros.python",
         "python-rpm-macros/macros.python3",
         "ghc-srpm-macros/macros.ghc-srpm",
         "ghc-rpm-macros/macros.ghc-extra",
@@ -3799,10 +3806,46 @@ def _distro_macro_loads(spec_root: Path, tmp: Path) -> list[str]:
     return loads
 
 
+_LUA_MODULE_MAP = (
+    ("oreon-rpm-config/common.lua", "oreon/common.lua"),
+    ("python-srpm-macros/python.lua", "oreon/srpm/python.lua"),
+    ("fonts-srpm-macros/fonts.lua", "oreon/srpm/fonts.lua"),
+    ("forge-srpm-macros/forge.lua", "oreon/srpm/forge.lua"),
+    ("forge-srpm-macros/_forge_util.lua", "oreon/srpm/_forge_util.lua"),
+    ("pyproject-rpm-macros/pyproject_getopt.lua", "oreon/rpm/pyproject_getopt.lua"),
+)
+
+_LUA_MODULE_NAMES = ("oreon.common", "oreon.srpm.python", "oreon.srpm.fonts",
+                     "oreon.srpm.forge", "oreon.srpm._forge_util", "oreon.rpm.pyproject_getopt")
+
+
+def _distro_lua_dir(spec_root: Path, tmp: Path) -> str | None:
+    """Copy the tree's lua modules into a cwd rpm's ./?.lua path can require."""
+    lua_dir = Path(tmp) / "oreon-lua"
+    made = False
+    for src, dst in _LUA_MODULE_MAP:
+        s = spec_root / src
+        if not s.is_file():
+            continue
+        d = lua_dir / dst
+        d.parent.mkdir(parents=True, exist_ok=True)
+        text = s.read_text(encoding="utf-8", errors="replace")
+        for name in _LUA_MODULE_NAMES:
+            module = lua_dir / (name.replace(".", "/") + ".lua")
+            text = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
+                          'dofile("%s")' % module, text)
+        d.write_text(text, encoding="utf-8")
+        made = True
+    return str(lua_dir) if made else None
+
+
 def _rpmspec_target_args(arch: str | None) -> list[str]:
     if not arch:
         return []
-    return ["--target", "%s-redhat-linux" % arch]
+    # --target reinitializes the macro set from the vendor and re-defines the
+    # host distro macros, so the undefines have to come after it
+    return ["--target", "%s-redhat-linux" % arch,
+            "--undefine", "rhel", "--undefine", "fedora", "--undefine", "eln"]
 
 
 def _rpmspec_distro_args() -> list[str]:
@@ -5684,20 +5727,12 @@ def _toml_value(value: Any) -> str:
     return _toml_quote(str(value))
 
 
-def _nvchecker_cmd() -> list[str]:
-    exe = shutil.which("nvchecker")
-    if exe:
-        return [exe]
-    try:
-        import nvchecker  # noqa: F401
-    except ImportError:
-        raise click.ClickException(
-            "nvchecker not found, install it (pip install 'nvchecker[pypi]' or dnf install nvchecker)"
-        )
-    return [sys.executable, "-m", "nvchecker"]
-
-
 _RE_ATOM_TAG = r"<title>(?:v)?(\d[\w.+~-]*)</title>"
+_RE_ATOM_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I)
+_RE_ATOM_VER = re.compile(
+    r"(?i)(?<![A-Za-z0-9])v?(\d+(?:\.\d+)+(?:[-._]?(?:alpha|beta|rc|pre|dev)\d*)?)"
+)
+_RE_ATOM_PRE = re.compile(r"(?i)(?:alpha|beta|rc|pre|dev)")
 
 
 def _nv_normalize_version(ver: str) -> str:
@@ -6057,6 +6092,23 @@ def _ver_rank(ver: str) -> tuple[tuple[int, ...], str]:
     return nums, suffix
 
 
+def _best_atom_version(text: str) -> str:
+    found = []
+    for title in _RE_ATOM_TITLE.findall(text or ""):
+        title = re.sub(r"<[^>]+>", "", title)
+        title = re.sub(r"\([^)]*\)", " ", title)
+        match = _RE_ATOM_VER.search(title)
+        if not match:
+            continue
+        ver = _nv_normalize_version(match.group(1))
+        if _nv_is_sane_version(ver):
+            found.append(ver)
+    if not found:
+        return ""
+    stable = [ver for ver in found if not _RE_ATOM_PRE.search(ver)]
+    return max(stable or found, key=_ver_rank)
+
+
 def _best_regex_version(text: str, pattern: str) -> str:
     try:
         rx = re.compile(pattern)
@@ -6194,10 +6246,28 @@ def _nvchecker_run(entries: dict[str, dict[str, Any]]) -> dict[str, str]:
         last_print = 0
         netn = _host_workers("net")
         _status_line("check 0/%d (%d http)" % (total, netn))
-        timeout = httpx.Timeout(2.0, connect=0.8)
+        timeout = httpx.Timeout(12.0, connect=4.0)
         limits = httpx.Limits(max_connections=netn, max_keepalive_connections=netn)
         headers = {"User-Agent": "orbscli-spec-bump", "Accept": "*/*"}
         sem = asyncio.Semaphore(netn)
+
+        async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
+            last = None
+            for attempt in (0, 1):
+                try:
+                    resp = await client.get(url)
+                except Exception:
+                    if attempt:
+                        return None
+                    continue
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    last = resp
+                    if attempt:
+                        return resp
+                    await asyncio.sleep(0.6)
+                    continue
+                return resp
+            return last
 
         async with httpx.AsyncClient(
             timeout=timeout,
@@ -6211,18 +6281,32 @@ def _nvchecker_run(entries: dict[str, dict[str, Any]]) -> dict[str, str]:
                 kind, url, extra = job
                 ver = ""
                 async with sem:
-                    try:
-                        resp = await client.get(url)
-                        if resp.status_code == 429:
-                            await asyncio.sleep(0.4)
-                            resp = await client.get(url)
-                        if resp.status_code < 400:
-                            if kind == "json":
+                    resp = await _get(client, url)
+                    if resp is not None and resp.status_code < 400:
+                        if kind == "json":
+                            try:
                                 ver = _json_version(extra, resp.json())
-                            else:
-                                ver = _best_regex_version(resp.text, extra)
-                    except Exception:
-                        ver = ""
+                            except Exception:
+                                ver = ""
+                        else:
+                            ver = _best_regex_version(resp.text, extra)
+                            if url.rstrip("/").endswith("tags.atom"):
+                                atom = _best_atom_version(resp.text)
+                                if atom and (not ver or _ver_rank(atom) > _ver_rank(ver)):
+                                    ver = atom
+                            if (
+                                not ver
+                                and "github.com/" in url
+                                and url.rstrip("/").endswith("tags.atom")
+                            ):
+                                repo = url.split("github.com/", 1)[1].split("/tags.atom", 1)[0]
+                                rel = await _get(client, "https://github.com/%s/releases/latest" % repo)
+                                if rel is not None and rel.status_code < 400:
+                                    match = re.search(r"/releases/tag/([^/?#]+)$", str(rel.url))
+                                    if match:
+                                        got = _nv_normalize_version(unquote(match.group(1)))
+                                        if _nv_is_sane_version(got):
+                                            ver = got
                 if ver and _nv_is_sane_version(ver):
                     out[name] = ver
                 done += 1
@@ -8126,7 +8210,8 @@ def _repair_chain_from_logs(chain_id, log_dir, spec_root, release_ref, source_di
                 repo_checksum_verified = _repair_repository_checksums(combined)
             with tempfile.TemporaryDirectory(prefix='orbscli-repair-metadata-') as metadata_dir:
                 loads = _distro_macro_loads(root, Path(metadata_dir))
-                metadata = _plancmd.P.Tooling(module, root, loads, Path(metadata_dir))
+                metadata = _plancmd.P.Tooling(module, root, loads, Path(metadata_dir),
+                                              lua_dir=_distro_lua_dir(root, Path(metadata_dir)))
                 expanded_spec = (metadata.expanded('x86_64', specs[0])
                                  if _fastfix_unpackaged_files(combined) and len(_files_section_spans(specs[0].read_text())) > 1 else None)
                 def resolve_artifact(kind, name):

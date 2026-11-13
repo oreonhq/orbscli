@@ -258,6 +258,71 @@ def test_commit_one_package():
     assert bad and "starts with grep" in bad[0]
 
 
+def _identity(repo: Path) -> None:
+    os.environ["GIT_AUTHOR_NAME"] = "Test"
+    os.environ["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    os.environ["GIT_COMMITTER_NAME"] = "Test"
+    os.environ["GIT_COMMITTER_EMAIL"] = "test@example.com"
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+
+
+def test_unstaged_commits(tmp_path: Path):
+    repo = tmp_path
+    _identity(repo)
+    sed = repo / "oreon-11-rp1" / "sed"
+    sed.mkdir(parents=True)
+    spec = sed / "sed.spec"
+    spec.write_text("Name: sed\nVersion: 1\nBuildRequires: gcc\n\n%build\nmake\n")
+    _git(repo, "add", ".")
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "start"], check=True, capture_output=True, text=True)
+    spec.write_text("Name: sed\nVersion: 1\nBuildRequires: gcc\nBuildRequires: make\n\n%build\nmake\n")
+    grep = repo / "oreon-11-rp1" / "grep"
+    grep.mkdir(parents=True)
+    (grep / "grep.spec").write_text("Name: grep\nVersion: 1\n")
+    awk = repo / "oreon-11-rp1" / "gawk"
+    awk.mkdir(parents=True)
+    (awk / "gawk.spec").write_text("Name: gawk\nVersion: 1\nRelease: 1\n")
+    _git(repo, "add", "oreon-11-rp1/gawk")
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "gawk"], check=True, capture_output=True, text=True)
+    (awk / "gawk.spec").unlink()
+    (repo / "README.md").write_text("notes\n")
+    policy.commit_unstaged(assume_yes=True, repo=repo)
+    log = subprocess.run(
+        ["git", "-C", str(repo), "log", "--format=%s"],
+        check=True, capture_output=True, text=True,
+    )
+    subjects = log.stdout.splitlines()
+    assert "sed: modify BuildRequires section" in subjects
+    assert "grep: add this spec" in subjects
+    assert "gawk: delete this spec" in subjects
+    assert "README.md" in subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    spec.write_text("Name: sed\nVersion: 2\nBuildRequires: gcc\nBuildRequires: make\n\n%build\nmake -j\n")
+    policy.commit_unstaged(assume_yes=True, repo=repo)
+    last = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%s"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert last == "sed: modification to this spec, see diff"
+    (sed / "sed-fix.patch").write_text("patch\n")
+    policy.commit_unstaged(assume_yes=True, repo=repo)
+    last = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%s"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert last == "sed: modify Patch section"
+    spec.write_text(spec.read_text() + "\n# staged only\n")
+    _git(repo, "add", "oreon-11-rp1/sed/sed.spec")
+    try:
+        policy.commit_unstaged(assume_yes=True, repo=repo)
+    except click.ClickException as exc:
+        assert "nothing unstaged" in str(exc)
+    else:
+        raise AssertionError("a staged-only edit was committed")
+
+
 def test_docs_commit_is_free():
     assert policy.check_commit("write the packaging notes", ["README.md"]) == []
 

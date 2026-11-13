@@ -21,8 +21,8 @@ FIXED = {
     "_datarootdir": "/usr/share", "_includedir": "/usr/include", "_sysconfdir": "/etc",
     "_mandir": "/usr/share/man", "_docdir": "/usr/share/doc", "_localstatedir": "/var",
     "_unitdir": "/usr/lib/systemd/system", "_texmf_main": "/usr/share/texlive/texmf-dist",
-    "_texmf_dist": "/usr/share/texlive/texmf-dist", "python3_sitelib": "/usr/lib/python3.14/site-packages",
-    "python3_sitearch": "/usr/lib64/python3.14/site-packages", "python3_version": "3.14",
+    "_texmf_dist": "/usr/share/texlive/texmf-dist", "python3_sitelib": "/usr/lib/python3.15/site-packages",
+    "python3_sitearch": "/usr/lib64/python3.15/site-packages", "python3_version": "3.15",
     "python3_pkgversion": "3", "_isa": "",
     "perl_vendorlib": "/usr/share/perl5/vendor_perl", "perl_vendorarch": "/usr/lib64/perl5/vendor_perl",
     "perl_privlib": "/usr/share/perl5", "perl_archlib": "/usr/lib64/perl5",
@@ -266,6 +266,8 @@ def scan_all(root, names, arches, jobs=8, loads=()):
     HOST.clear()
     HOST.update(tree_macros(root))
     HOST.update(host_macros(loads))
+    HOST["rhel"] = ""
+    HOST["eln"] = ""
     size = max(1, len(names) // (jobs * 8))
     chunks = [(str(root), names[index:index + size]) for index in range(0, len(names), size)]
     out = {}
