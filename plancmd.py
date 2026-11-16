@@ -13,7 +13,6 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 
 import click
@@ -64,6 +63,7 @@ class Context:
                  repo_branch=""):
         self.cli = cli
         self.release = release
+        self.repo_base = repo_base
         self.arches = arches
         self.jobs = jobs
         self.quiet = quiet
@@ -189,25 +189,37 @@ def common(func):
 
 def selection(func):
     options = [
-        click.option("--packages", "packages_blob", help="Names separated by spaces, commas or newlines. - reads stdin."),
-        click.option("--packages-file", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+        click.option("--packages", "packages_blob",
+                     help="Only these packages (and what the planner must build first). Does not pull every bumped package."),
+        click.option("--packages-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+                     help="Like --packages, one name list from a file."),
         click.option("--group", "groups", multiple=True, help="Only this group. Can repeat."),
-        click.option("--failed-chain", "chain_id", type=click.IntRange(min=1), help="Failed and later packages of a chain."),
+        click.option("--failed-chain", "chain_id", type=click.IntRange(min=1),
+                     help="Failed and later packages of a chain. Does not pull every bumped package."),
         click.option("--pushed", is_flag=True, help="Committed specs changed against origin/HEAD."),
+        click.option("--also-bumped", is_flag=True,
+                     help="With --packages/--failed-chain/--pushed, also seed every package newer than the repo."),
     ]
     for option in reversed(options):
         func = option(func)
     return func
 
 
+def expand_bumped_wanted(exact, wanted, also_bumped):
+    return bool((not exact and not wanted) or also_bumped)
+
+
 def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed):
     names = None
+    exact = False
     if sum(bool(x) for x in (packages_blob, packages_file, chain_id, pushed)) > 1:
         raise click.UsageError("Choose one of --packages, --packages-file, --failed-chain, --pushed.")
     if packages_file:
         names = cli.parse_package_blob(packages_file.read_text(encoding="utf-8"))
+        exact = True
     elif packages_blob:
         names = cli.parse_package_blob(click.get_text_stream("stdin").read() if packages_blob == "-" else packages_blob)
+        exact = True
     elif chain_id:
         base, token = cli.get_api_url(), cli.get_token()
         status = cli.http_json("GET", base, "/api/builds/chain/%d/status" % chain_id, token=token,
@@ -218,15 +230,24 @@ def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
         for group in (status.get("groups") or [])[current:]:
             names.extend(group)
         names = list(dict.fromkeys(names))
+        exact = True
     elif pushed:
         repo_root = Path(__file__).resolve().parent.parent
         names = cli._chain_seed_names(cli._git_changed_spec_paths(repo_root, ctx.root, True))
+        exact = True
     if names is None:
         names = list(ctx.names)
     wanted = set(groups)
     if wanted:
         names = [name for name in names if ctx.group_of.get(name) in wanted]
-    return list(dict.fromkeys(names)), wanted
+    names = list(dict.fromkeys(names))
+    if exact:
+        unknown = [name for name in names if name not in ctx.names]
+        if unknown:
+            raise click.ClickException("Unknown packages: %s" % ", ".join(unknown))
+        if not names:
+            raise click.ClickException("No packages selected.")
+    return names, wanted, exact
 
 
 def report_blocked(plan, ctx, limit=0):
@@ -258,63 +279,48 @@ def write_blockers(path, plan, ctx):
                                      indent=1) + "\n", encoding="utf-8")
 
 
-def _side_tag_built_names(cli, ctx, side_tag, names, jobs):
-    """Names with success builds for every arch via this side tag.
+def _side_tag_repos(cli, ctx, side_tag, refresh=False):
+    tags = cli._side_tag_repo_dirs(side_tag)
+    if not tags:
+        return {}
+    urls = {arch: [cli._repo_url(ctx.repo_base, ctx.release, tag, arch) for tag in tags]
+            for arch in ctx.arches}
+    out = {}
+    jobs = [(arch, url) for arch, ulist in urls.items() for url in ulist]
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(jobs) or 1))) as pool:
+        loaded = list(pool.map(lambda item: (item[0], _load_repo_tolerant(item[1], CACHE, refresh)), jobs))
+    for arch, (repo, err) in loaded:
+        if repo is None:
+            continue
+        merged = out.setdefault(arch, P.Repo())
+        for key, evrs in repo.sources.items():
+            merged.sources.setdefault(key, set()).update(evrs)
+        for key, entries in repo.provides.items():
+            merged.provides.setdefault(key, []).extend(entries)
+        merged.binaries.update(repo.binaries)
+    return out
 
-    Only drops when the newest side-tag success is newer than the last
-    commit touching the spec dir, and the dir has no uncommitted changes.
-    Otherwise the build predates the current spec and a rebuild is needed.
-    """
+
+def _side_tag_built_names(cli, ctx, side_tag, names, jobs):
     if not side_tag or not names:
         return set()
-    token = cli.get_token()
-    api_base = cli.get_api_url()
-
-    def arch_hits(name):
-        try:
-            data = cli.http_json("GET", api_base, "/api/builds", token=token,
-                                 params={"search": name, "status": "success", "limit": 1000})
-        except Exception:
-            return None
-        hits = set()
-        newest = ""
-        for job in data.get("items", []):
-            if job.get("package_name") != name or job.get("side_tag_name") != side_tag:
-                continue
-            hits.add(job.get("architecture"))
-            created = job.get("created_at") or ""
-            if created > newest:
-                newest = created
-        return hits, newest
-
-    def git_state(name):
-        try:
-            dirty = subprocess.run(["git", "-C", str(ctx.root), "status", "--porcelain", "--", name],
-                                   capture_output=True, text=True, timeout=30).stdout.strip()
-            out = subprocess.run(["git", "-C", str(ctx.root), "log", "-1", "--format=%ct", "--", name],
-                                 capture_output=True, text=True, timeout=30).stdout.strip()
-            return bool(dirty), int(out) if out else None
-        except Exception:
-            return None, None
-
+    repos = _side_tag_repos(cli, ctx, side_tag)
+    if not repos or any(arch not in repos for arch in ctx.arches):
+        return set()
     done = set()
-    with ThreadPoolExecutor(max_workers=max(1, min(8, jobs or 8))) as pool:
-        for name, (hits, newest) in zip(names, pool.map(arch_hits, names)):
-            if hits is None:
-                continue
-            if set(ctx.arches) > hits:
-                continue
-            dirty, commit_ts = git_state(name)
-            if dirty:
-                continue
-            if commit_ts is None:
-                continue
-            try:
-                build_ts = int(datetime.fromisoformat(newest.replace("Z", "+00:00")).timestamp())
-            except Exception:
-                continue
-            if build_ts > commit_ts:
-                done.add(name)
+    for name in names:
+        base = P.show(name)
+        evr, rpm_name, error = ctx.specs.evr(base)
+        if error or evr is None:
+            continue
+        ok = True
+        for arch in ctx.arches:
+            have = repos[arch].sources.get(rpm_name) or ()
+            if not any(P.evr_compare(tuple(evr), tuple(item)) <= 0 for item in have):
+                ok = False
+                break
+        if ok:
+            done.add(base)
     return done
 
 
@@ -351,13 +357,19 @@ def register(cli_group, cli):
     def chain_command(**kw):
         ctx = Context(cli, kw["release"], kw["spec_root"], kw["repo_base"], _arches(kw["arch"]),
                       kw["side_tag"], kw["jobs"], kw["refresh"], repo_branch=kw.get("repo_branch") or "")
-        seeds, wanted = pick_seeds(cli, ctx, kw["packages_blob"], kw["packages_file"], kw["groups"],
-                                   kw["chain_id"], kw["pushed"])
+        if kw.get("drop_side_tag_built") and not kw.get("side_tag"):
+            raise click.UsageError("--drop-side-tag-built needs --side-tag")
+        seeds, wanted, exact = pick_seeds(cli, ctx, kw["packages_blob"], kw["packages_file"], kw["groups"],
+                                          kw["chain_id"], kw["pushed"])
         requested = list(seeds)
-        if not wanted:
+        expand_bumped = expand_bumped_wanted(exact, wanted, kw.get("also_bumped"))
+        if expand_bumped:
             ctx.specs.prefetch(ctx.names, kw["jobs"])
             seeds = list(dict.fromkeys(seeds + bumped_names(ctx.specs, ctx.repos, ctx.arches, ctx.names)))
-        ctx.say("Planning %d packages" % len(seeds))
+        elif exact:
+            ctx.specs.prefetch(sorted(set(seeds)), kw["jobs"])
+        ctx.say("Planning %d packages%s" % (
+            len(seeds), " (exact selection)" if exact and not kw.get("also_bumped") else ""))
         plan = ctx.planner(dynamic=not kw["no_dynamic"]).plan(seeds)
         layers = plan.layers
         needs = {}
@@ -367,7 +379,7 @@ def register(cli_group, cli):
         if kw.get("drop_side_tag_built"):
             dropped = _side_tag_built_names(cli, ctx, kw["side_tag"], plan.names(), kw["jobs"])
             if dropped:
-                layers = [[n for n in layer if n not in dropped] for layer in layers]
+                layers = [[n for n in layer if P.show(n) not in dropped] for layer in layers]
                 layers = [layer for layer in layers if layer]
                 ctx.say("Dropping %d already built via side tag %s: %s" % (
                     len(dropped), kw["side_tag"], ", ".join(sorted(dropped))))
@@ -402,7 +414,7 @@ def register(cli_group, cli):
             for group, names in sorted(needs.items()):
                 click.echo("Needs group %s first for: %s" % (group, ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")),
                            err=True)
-        if not wanted:
+        if expand_bumped:
             in_chain = [P.show(n) for layer in layers for n in layer]
             if kw.get("drop_side_tag_built"):
                 in_chain += sorted(dropped)
@@ -445,18 +457,13 @@ def register(cli_group, cli):
     @grp_plan.command("chain")
     @chain_options
     def cmd_chain(**kw):
-        """Ordered chain for everything the repo does not have at the spec version.
-
-        Packages that cannot build yet are left out and listed with the reason.
-        The chain only contains packages whose build requirements are in the repo
-        or built earlier in the same chain.
-        """
+        """Ordered build chain."""
         chain_command(**kw)
 
     @cli_group.command("generate-chain", short_help="Print a build chain")
     @chain_options
     def cmd_generate_chain(**kw):
-        """Print a build chain. Same command as plan chain."""
+        """Print a build chain. Same as plan chain."""
         chain_command(**kw)
 
     cli.cmd_plan_chain = cmd_chain
@@ -578,7 +585,7 @@ def register(cli_group, cli):
         """
         chosen = {item.strip() for item in stages.split(",") if item.strip()}
         ctx = Context(cli, release, spec_root, repo_base, _arches(arch), side_tag, jobs, refresh, repo_branch=repo_branch)
-        seeds, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
+        seeds, _, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
         ctx.specs.prefetch([name for name in seeds if name in ctx.specs], jobs)
         todo = [name for name in seeds if name in ctx.specs and (include_current or not ctx.specs.done(name, ctx.repos))]
         ctx.specs.load_many(todo, jobs)
@@ -679,7 +686,7 @@ def register(cli_group, cli):
         br_re = re.compile(r"(?m)^BuildRequires:\s*(.+?)\s*$")
         marker = "# generated BuildRequires, refresh with: orbscli plan bake"
         ctx = Context(cli, release, spec_root, repo_base, _arches(arch), side_tag, jobs, refresh, repo_branch=repo_branch)
-        seeds, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
+        seeds, _, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
         todo = [name for name in seeds if name in ctx.specs]
         ctx.specs.prefetch(todo, jobs)
         ctx.specs.load_many(todo, jobs)
@@ -871,7 +878,7 @@ def register(cli_group, cli):
         rich_re = re.compile(r"(?m)^BuildRequires:\s*\(\s*(\S+)\s+(if|unless)\s+(\S+)\s*\)\s*$")
         plain_re = re.compile(r"(?m)^BuildRequires:\s*(\S+)\s*$")
         ctx = Context(cli, release, spec_root, repo_base, _arches(arch), side_tag, jobs, refresh, repo_branch=repo_branch)
-        seeds, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
+        seeds, _, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
         todo = [name for name in seeds if name in ctx.specs]
         ctx.specs.prefetch(todo, jobs)
         ctx.specs.load_many(todo, jobs)
@@ -973,7 +980,7 @@ def register(cli_group, cli):
                       chain_id, pushed, write):
         """Show or write the self switching bootstrap block for packages in cycles."""
         ctx = Context(cli, release, spec_root, repo_base, _arches(arch), side_tag, jobs, refresh, repo_branch=repo_branch)
-        seeds, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
+        seeds, _, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
         plan = ctx.planner(dynamic=True).plan(seeds)
         for name, args in sorted(plan.bootstrap.items()):
             have = P.has_switch(ctx.specs[name])

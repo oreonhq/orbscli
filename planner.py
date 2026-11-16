@@ -615,6 +615,10 @@ def _file_provides(found, name, path, wide):
             soname = re.search(r"/(lib[A-Za-z0-9_+.-]*\.so\.\d+)$", path)
             if soname and literal:
                 found[name].add(soname[1] + "()" + wide)
+            soname_glob = re.search(r"/(lib[A-Za-z0-9_+.-]*\.so\.\d+)\*$", path)
+            if soname_glob:
+                found[name].add(soname_glob[1] + "()" + wide)
+
     return found
 
 
@@ -726,7 +730,9 @@ class Tooling:
     def command(self, arch, spec, extra=()):
         command = ["rpmspec", *self.cli._rpmspec_distro_args(), *self.cli._rpmspec_target_args(arch),
                    "--define", "dist .or11", "--define", "_tmppath " + self.tmp,
-                   "--define", "_sourcedir " + str(Path(spec).parent), *extra]
+                   "--define", "_sourcedir " + str(Path(spec).parent),
+                   "--define", "oreon_bootstrap %{nil}",
+                   "--define", "oreon_bootstrap_probe 1", *extra]
         for load in self.loads:
             command += ["--load", self.lua_fixed(load)]
         if self.brs_of is not None:
@@ -1130,12 +1136,60 @@ class Resolver:
         owners = self.spec_providers(_ISA.sub("", name), op, want)
         mine = owners & self.chain
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
+            gaps, _missing = self.repo_br_gaps(name, op, want, arch)
+            if gaps:
+                return Resolution(False, gaps, set())
             return Resolution()
         if mine:
             return Resolution(False, mine | self.spec_runtime(mine, arch), set())
         if owners:
             return Resolution(False, owners, set())
         return Resolution(False, set(), {text.strip()})
+
+    def repo_br_gaps(self, name, op, want, arch):
+        repo = self.repos[arch]
+        entries = [entry for entry in repo.provides.get(name, ()) if provide_holds(entry, op, want)]
+        owners, missing, seen = set(), set(), set()
+
+        def note(wanted, rop, rwant, *, virtual_only=False):
+            if virtual_only and "(" not in wanted:
+                return False
+            rname = _ISA.sub("", wanted)
+            if self.served(repo, rname, rop, rwant):
+                return True
+            found = self.spec_providers(rname, rop, rwant)
+            if found:
+                owners.update(found)
+            elif not virtual_only:
+                if rop and rwant is not None and rwant[1]:
+                    missing.add("%s %s %s" % (wanted, rop, rwant[1]))
+                else:
+                    missing.add(wanted)
+            return False
+
+        for entry in entries:
+            binary = entry[2] if len(entry) > 2 and entry[2] else name
+            for wanted, rop, rwant in repo.requires.get(binary, ()):
+                if not wanted or wanted.startswith(("rpmlib(", "/")):
+                    continue
+                key = (wanted, rop, rwant)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not note(wanted, rop, rwant):
+                    continue
+                rname = _ISA.sub("", wanted)
+                for pe in (e for e in repo.provides.get(rname, ()) if provide_holds(e, rop, rwant)):
+                    pbin = pe[2] if len(pe) > 2 and pe[2] else rname
+                    for w2, op2, want2 in repo.requires.get(pbin, ()):
+                        if not w2 or w2.startswith(("rpmlib(", "/")):
+                            continue
+                        key2 = (w2, op2, want2)
+                        if key2 in seen:
+                            continue
+                        seen.add(key2)
+                        note(w2, op2, want2, virtual_only=True)
+        return owners, missing
 
     def base_only(self, repo, name, op, want):
         """A Python module provided only by the base branch, which a side-tag buildroot does not see."""
@@ -1456,6 +1510,7 @@ class Planner:
         self.commit_cache = {}
         self.fresh_notes = {}
         self.force = set()
+        self.stale_first = set()
 
     def _spec_would_satisfy(self, name, owner):
         for text in self.edge_reqs.get((name, owner), ()):
@@ -1835,8 +1890,91 @@ class Planner:
         self.split_multi(graph, reasons, notes)
         self.split_self(graph, reasons, notes)
         self.split_multi(graph, reasons, notes)
+        self.split_unmet(graph, reasons, notes)
+
+    def split_unmet(self, graph, reasons, notes):
+        for name in sorted(show(node) for node in graph):
+            if name not in graph or name + BOOT in graph or name in self.bootstrap:
+                continue
+            if name not in self.specs or not alt_args(self.specs[name]):
+                continue
+            if not self.handler_needs_bootstrap(name):
+                continue
+            gap_owners = self.bootstrap_gap_owners(name) & set(graph)
+            if not gap_owners:
+                continue
+            gap_owners = {owner for owner in gap_owners
+                          if self._br_uses_published(owner, name) and self._published_needs(name, owner)}
+            if not gap_owners:
+                continue
+            owners = self.alt_owners(name)
+            if owners is None:
+                reasons[name].append("bootstrap BuildRequires do not resolve")
+                continue
+            trial = self.force_bootstrap(graph, set(graph), [name])
+            if trial is None:
+                reasons[name].append("bootstrap BuildRequires do not resolve")
+                continue
+            for owner in gap_owners:
+                if owner in trial and owner != name and owner != name + BOOT:
+                    trial.setdefault(owner, set()).add(name + BOOT)
+            graph.clear()
+            graph.update(trial)
+            self.bootstrap[name] = alt_args(self.specs[name])
+            if not has_switch(self.specs[name]):
+                reasons[name].append("spec has no %oreon_bootstrap line, run plan bootstrap --write")
+            else:
+                notes[name] = "listed twice, the first build bootstraps itself while its BuildRequires do not resolve"
+
+    def _br_uses_published(self, owner, name):
+        spec = self.specs.get(owner)
+        if not spec:
+            return False
+        for arch, reqs in self.own_requirements(spec).items():
+            repo = self.repos[arch]
+            for req in reqs:
+                atom, op, want = split_atom(req)
+                if not atom or atom.startswith(("%", "(")):
+                    continue
+                key = _ISA.sub("", atom)
+                if not self.resolver.served(repo, key, op, want):
+                    continue
+                for entry in repo.provides.get(key, ()):
+                    binary = entry[2] if len(entry) > 2 else None
+                    source = repo.binaries.get(binary) if binary else None
+                    if source == name or binary == name or key == name:
+                        return True
+        return False
+
+    def _published_needs(self, name, owner):
+        for arch in self.arches:
+            repo = self.repos[arch]
+            for binary, source in repo.binaries.items():
+                if source != name and binary != name:
+                    continue
+                for wanted, rop, rwant in repo.requires.get(binary, ()):
+                    if not wanted or wanted.startswith(("rpmlib(", "/")):
+                        continue
+                    if owner in self.resolver.spec_providers(_ISA.sub("", wanted), rop, rwant):
+                        return True
+        return False
+
+    def bootstrap_gap_owners(self, name):
+        spec = self.specs[name]
+        full = self.own_requirements(spec)
+        boot = self.own_requirements(spec, extra=alt_args(spec))
+        gap_fn = _handler(spec).gated_requires
+        found = set()
+        for arch in spec.arches:
+            for req in gap_fn(full.get(arch, ()), boot.get(arch, ())):
+                atom, op, want = split_atom(req)
+                if not atom or atom.startswith("%"):
+                    continue
+                found |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+        return found
 
     def split_multi(self, graph, reasons, notes):
+        peeled = set()
         while True:
             components = sorted(sorted(part) for part in tarjan(graph) if len(part) > 1)
             if not components:
@@ -1857,14 +1995,32 @@ class Planner:
                     if result:
                         break
             if not result:
+                todo = [name for name in candidates if name not in peeled]
+                if todo:
+                    trial = self.force_bootstrap(graph, members, todo)
+                    if trial is not None:
+                        peeled.update(todo)
+                        graph.clear()
+                        graph.update(trial)
+                        for name in todo:
+                            self.bootstrap[name] = alt_args(self.specs[name])
+                            if not has_switch(self.specs[name]):
+                                reasons[name].append("spec has no %oreon_bootstrap line, run plan bootstrap --write")
+                            else:
+                                notes[name] = ("listed twice, the first build bootstraps itself "
+                                               "while its BuildRequires do not resolve")
+                        continue
                 text = "dependency cycle with no working bootstrap option: " + ", ".join(component)
                 for name in component:
                     reasons[name].append(text)
+                    if name.endswith(BOOT):
+                        reasons[show(name)].append(text)
                     graph[name] = {dep for dep in graph[name] if dep not in members}
                 continue
             trial, applied = result
             graph.clear()
             graph.update(trial)
+            peeled.update(applied)
             for name in applied:
                 self.bootstrap[name] = alt_args(self.specs[name])
                 if not has_switch(self.specs[name]):
@@ -1990,33 +2146,48 @@ class Planner:
         """
         if name in early:
             return early[name]
+        base = show(name)
+        if name in trail:
+            return None
+        if name.endswith(BOOT):
+            picked = self.early_deps(name, sorted(graph.get(name, ())), graph, early, trail)
+            if picked is None:
+                return None
+            early[name] = name
+            graph[name] = set(picked.values())
+            return name
+        if name + BOOT in graph:
+            chosen = self.early_node(name + BOOT, graph, early, trail | {name})
+            if chosen is None:
+                return None
+            early[name] = chosen
+            return chosen
         closure = self.plain_early(name, graph, set())
         if closure is not None:
             for item in closure:
                 early[item] = item
             return name
-        if name in trail:
-            return None
-        plain = None
-        if name + BOOT not in graph:
-            plain = self.early_deps(name, sorted(graph.get(name, ())), graph, early, trail)
+        plain = self.early_deps(name, sorted(graph.get(name, ())), graph, early, trail)
         if plain is not None:
             early[name] = name
             graph[name] = set(plain.values())
             return name
-        if not alt_args(self.specs[name]) or not self.handler_needs_bootstrap(name):
+        if base not in self.specs:
             return None
-        owners = self.alt_owners(name)
+        if not alt_args(self.specs[base]) or not self.handler_needs_bootstrap(base):
+            return None
+        owners = self.alt_owners(base)
         if owners is None:
             return None
-        picked = self.early_deps(name, sorted(dep for dep in owners if dep in graph), graph, early, trail)
+        picked = self.early_deps(base, sorted(dep for dep in owners if dep in graph), graph, early, trail)
         if picked is None:
             return None
-        node = name + BOOT
-        early[name] = node
+        node = base + BOOT
+        early[base] = node
+        early[node] = node
         graph[node] = set(picked.values())
-        graph.setdefault(name, set()).add(node)
-        self.bootstrap[name] = alt_args(self.specs[name])
+        graph.setdefault(base, set()).add(node)
+        self.bootstrap[base] = alt_args(self.specs[base])
         return node
 
     def split_replacements(self, graph, reasons, notes):
@@ -2032,6 +2203,7 @@ class Planner:
         """
         heads, first, stale_heads, stale_first = [], set(), [], set()
         names = sorted(key for key in graph if not key.endswith(BOOT) and key not in self.done
+                       and not reasons.get(key)
                        and (self.replaced(key) or self.buildroot_update(key)))
         stale = {name for name in names if self.stale_replacement(name) or self.buildroot_update(name)}
         for name in sorted(names, key=lambda item: (item not in stale, item)):
@@ -2040,6 +2212,12 @@ class Planner:
             early = {}
             node = self.early_node(name, graph, early, set())
             if node is None:
+                graph.clear()
+                graph.update(saved)
+                self.bootstrap = saved_boot
+                notes[name] = self.lead_reason(name) + " but its BuildRequires cannot all build first"
+                continue
+            if any(reasons.get(item) or reasons.get(show(item)) for item in early.values()):
                 graph.clear()
                 graph.update(saved)
                 self.bootstrap = saved_boot
@@ -2054,6 +2232,7 @@ class Planner:
             for dep, chosen in early.items():
                 if chosen.endswith(BOOT) and dep != name:
                     notes[dep] = "bootstrap build moved ahead for " + name
+        self.stale_first = set(stale_first)
         for key in graph:
             if key not in first:
                 graph[key].update(heads)
@@ -2076,6 +2255,9 @@ class Planner:
                     continue
                 if not self.resolver.served(repo, atom, op, want):
                     return True
+                owners, _missing = self.resolver.repo_br_gaps(atom, op, want, arch)
+                if owners:
+                    return True
         return False
 
     def alt_owners(self, name):
@@ -2088,7 +2270,7 @@ class Planner:
             self.alt_cache[name] = owners
         return self.alt_cache[name]
 
-    def try_split(self, graph, members, option):
+    def force_bootstrap(self, graph, members, option):
         trial = {key: set(value) for key, value in graph.items()}
         boots = set()
         for name in option:
@@ -2104,13 +2286,20 @@ class Planner:
             trial[name + BOOT] = {dep for dep in owners if dep in graph}
             boots.add(name + BOOT)
         chosen = set(option)
-        for node in list(members) + sorted(boots):
+        for node in list(trial):
             for name in chosen:
                 if name in trial[node] and node != name:
                     trial[node].discard(name)
                     trial[node].add(name + BOOT)
         for name in option:
-            trial[name].add(name + BOOT)
+            trial.setdefault(name, set()).add(name + BOOT)
+        return trial
+
+    def try_split(self, graph, members, option):
+        trial = self.force_bootstrap(graph, members, option)
+        if trial is None:
+            return None
+        boots = {name + BOOT for name in option}
         part = {key: value for key, value in trial.items() if key in members or key in boots}
         if all(len(piece) == 1 for piece in tarjan(part)):
             return trial, list(option)
@@ -2133,6 +2322,26 @@ class Planner:
                 base = key.removesuffix(BOOT)
                 blocked.setdefault(base, blocked[key])
 
+    def spec_provide_names(self, name):
+        spec = self.specs.get(show(name))
+        found = {show(name)}
+        if not spec:
+            return found
+        for binary in spec.binaries or ():
+            found.add(binary["name"])
+            for entry in binary.get("provides") or ():
+                if entry:
+                    found.add(entry[0])
+        return found
+
+    def policy_rank(self, name):
+        provs = self.spec_provide_names(name)
+        if provs & {"system-rpm-config", "redhat-rpm-config"}:
+            return 0
+        if "gcc(major)" in provs:
+            return 1
+        return 2
+
     def layer(self, graph, blocked):
         live = {name for name in graph if name not in blocked and show(name) not in blocked}
         remaining = set(live)
@@ -2142,8 +2351,26 @@ class Planner:
                            if all(dep not in remaining for dep in graph[name]))
             if not ready:
                 raise PlanError("internal error, cycle left in " + ", ".join(sorted(remaining)[:10]))
+            policy = {name for name in remaining if self.policy_rank(name) == 0}
+            need = set()
+            stack = list(policy)
+            seen = set()
+            while stack:
+                node = stack.pop()
+                for dep in graph.get(node, ()):
+                    if dep not in remaining or dep in seen:
+                        continue
+                    seen.add(dep)
+                    if self.policy_rank(dep) > 0:
+                        need.add(dep)
+                        stack.append(dep)
+            lead_prereqs = sorted(name for name in ready if name in need)
+            if lead_prereqs:
+                layers.append(lead_prereqs)
+                remaining -= set(lead_prereqs)
+                continue
             solo = sorted((name for name in ready if self.base_updater(name)),
-                          key=lambda name: (self.base_depth(name), name))
+                          key=lambda name: (self.policy_rank(name), self.base_depth(name), name))
             for name in solo:
                 layers.append([name])
             rest = [name for name in ready if name not in solo]

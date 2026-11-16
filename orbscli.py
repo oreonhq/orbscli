@@ -8439,6 +8439,43 @@ def cmd_build(
     default="https://github.com/oreonhq/rpm-specfiles.git",
 )
 @click.option("--distgit-branch", envvar="ORBSCLI_DISTGIT_BRANCH", default="main")
+def _chain_bootstrap_names(chain: str) -> set[str]:
+    names: list[str] = []
+    for layer in chain.replace("\n", " ").split(":"):
+        names.extend(part for part in layer.split() if part)
+    counts: dict[str, int] = {}
+    for name in names:
+        base = name.removesuffix("#boot")
+        counts[base] = counts.get(base, 0) + 1
+    return {name for name, count in counts.items() if count > 1}
+
+
+def _mark_chain_bootstrap_jobs(api_base: str, token: str, chain_id: int, names: set[str]) -> list[int]:
+    if not names:
+        return []
+    data = http_json(
+        "GET",
+        api_base,
+        f"/api/builds/chain/{chain_id}/status",
+        token=token,
+        params={"offset": 0},
+        timeout=60.0,
+    )
+    marked: list[int] = []
+    seen: set[str] = set()
+    for job in data.get("jobs") or []:
+        pkg = str(job.get("package_name") or job.get("package") or "")
+        if pkg not in names or pkg in seen:
+            continue
+        seen.add(pkg)
+        jid = int(job["job_id"] if "job_id" in job else job["id"])
+        http_json("POST", api_base, f"/api/builds/jobs/{jid}/bootstrap", token=token, timeout=60.0)
+        marked.append(jid)
+        if seen >= names:
+            break
+    return marked
+
+
 def cmd_chain_build(
     chain: str,
     release_ref: str,
@@ -8474,10 +8511,19 @@ def cmd_chain_build(
         json_body=body,
         timeout=300.0,
     )
+    chain_id = data.get("id")
     click.echo(
         "chain_id=%s status=%s groups=%s queued_jobs=%s"
-        % (data.get("id"), data.get("status"), data.get("total_layers"), data.get("queued_jobs"))
+        % (chain_id, data.get("status"), data.get("total_layers"), data.get("queued_jobs"))
     )
+    boot_names = _chain_bootstrap_names(chain)
+    if chain_id is not None and boot_names:
+        marked = _mark_chain_bootstrap_jobs(api_base, token, int(chain_id), boot_names)
+        if marked:
+            click.echo("bootstrap jobs marked: %s (%s)" % (
+                ",".join(str(j) for j in marked),
+                " ".join(sorted(boot_names)),
+            ))
 
 
 def _wait_job_and_maybe_log(api_base: str, token: str, job_id: int, log_dir: Path | None) -> None:

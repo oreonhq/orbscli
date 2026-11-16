@@ -39,6 +39,19 @@ class SourceMetadataError(RuntimeError):
     pass
 
 
+def _pyproject_script(name):
+    candidates = [
+        Path('/usr/lib/rpm/oreon') / name,
+        Path('/usr/lib/rpm/redhat') / name,
+        Path(__file__).resolve().parent.parent
+        / 'rpm-specfiles' / 'oreon-11-rp1' / 'pyproject-rpm-macros' / name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
 def _present_patch_sections(text, source, strip):
     parts = re.split(r'(?m)^(?=diff --git |--- (?!-))', text)
     head = parts[0] if parts and not parts[0].startswith(('diff --git ', '--- ')) else ''
@@ -320,7 +333,7 @@ def python_requirement(value, environment, extras=(), pkgversion="3"):
     if requirement.marker and not any(requirement.marker.evaluate({**environment, 'extra': extra})
                                       for extra in ('', *extras)):
         return []
-    location = Path('/usr/lib/rpm/redhat/pyproject_convert.py')
+    location = _pyproject_script('pyproject_convert.py')
     if not location.is_file():
         raise SourceMetadataError('Install pyproject-rpm-macros to convert Python version constraints.')
     spec = importlib.util.spec_from_file_location('orbscli_pyproject_convert', location)
@@ -1887,8 +1900,8 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None)
     words = shlex.split(command)
     if words and words[-1] == '>&2':
         words.pop()
-    script_directory = Path('/usr/lib/rpm/redhat')
-    script = script_directory / 'pyproject_buildrequires.py'
+    script = _pyproject_script('pyproject_buildrequires.py')
+    script_directory = script.parent
     if not script.is_file():
         raise SourceMetadataError('Install pyproject-rpm-macros to parse generator arguments')
     module_spec = importlib.util.spec_from_file_location('orbscli_pyproject_buildrequires', script)
