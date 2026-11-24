@@ -8422,6 +8422,56 @@ def cmd_build(
         for job in jobs_out:
             _wait_job_and_maybe_log(api_base, token, int(job["id"]), log_path)
 
+def _chain_bootstrap_names(chain: str) -> set[str]:
+    names: list[str] = []
+    explicit: set[str] = set()
+    for layer in chain.replace("\n", " ").split(":"):
+        for part in layer.split():
+            if not part:
+                continue
+            if part.endswith("#boot"):
+                base = part[: -len("#boot")]
+                explicit.add(base)
+                names.append(base)
+            else:
+                names.append(part)
+    counts: dict[str, int] = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    return explicit | {name for name, count in counts.items() if count > 1}
+
+
+def _mark_chain_bootstrap_jobs(api_base: str, token: str, chain_id: int, names: set[str]) -> list[int]:
+    if not names:
+        return []
+    marked: list[int] = []
+    for _ in range(20):
+        data = http_json(
+            "GET",
+            api_base,
+            f"/api/builds/chain/{chain_id}/status",
+            token=token,
+            params={"offset": 0},
+            timeout=60.0,
+        )
+        seen: set[str] = set()
+        marked = []
+        for job in data.get("jobs") or []:
+            pkg = str(job.get("package_name") or job.get("package") or "")
+            if pkg not in names or pkg in seen:
+                continue
+            seen.add(pkg)
+            jid = int(job["job_id"] if "job_id" in job else job["id"])
+            http_json("POST", api_base, f"/api/builds/jobs/{jid}/bootstrap", token=token, timeout=60.0)
+            marked.append(jid)
+            if seen >= names:
+                return marked
+        if seen:
+            return marked
+        time.sleep(0.5)
+    return marked
+
+
 @cli.command("chain-build", short_help="Submit an ordered chain")
 @click.argument("chain")
 @click.option("--release", "release_ref", required=True, help="Release id or releasename")
@@ -8439,43 +8489,6 @@ def cmd_build(
     default="https://github.com/oreonhq/rpm-specfiles.git",
 )
 @click.option("--distgit-branch", envvar="ORBSCLI_DISTGIT_BRANCH", default="main")
-def _chain_bootstrap_names(chain: str) -> set[str]:
-    names: list[str] = []
-    for layer in chain.replace("\n", " ").split(":"):
-        names.extend(part for part in layer.split() if part)
-    counts: dict[str, int] = {}
-    for name in names:
-        base = name.removesuffix("#boot")
-        counts[base] = counts.get(base, 0) + 1
-    return {name for name, count in counts.items() if count > 1}
-
-
-def _mark_chain_bootstrap_jobs(api_base: str, token: str, chain_id: int, names: set[str]) -> list[int]:
-    if not names:
-        return []
-    data = http_json(
-        "GET",
-        api_base,
-        f"/api/builds/chain/{chain_id}/status",
-        token=token,
-        params={"offset": 0},
-        timeout=60.0,
-    )
-    marked: list[int] = []
-    seen: set[str] = set()
-    for job in data.get("jobs") or []:
-        pkg = str(job.get("package_name") or job.get("package") or "")
-        if pkg not in names or pkg in seen:
-            continue
-        seen.add(pkg)
-        jid = int(job["job_id"] if "job_id" in job else job["id"])
-        http_json("POST", api_base, f"/api/builds/jobs/{jid}/bootstrap", token=token, timeout=60.0)
-        marked.append(jid)
-        if seen >= names:
-            break
-    return marked
-
-
 def cmd_chain_build(
     chain: str,
     release_ref: str,
@@ -9752,6 +9765,16 @@ def cmd_bulk_bump(
     )
 
 
+def _pkghash_name_score(package: str, name: str) -> int:
+    if name == package:
+        return 2
+    if name.endswith("-debuginfo") or name.endswith("-debugsource"):
+        return -1
+    if name.startswith(package + "-"):
+        return 1
+    return 0
+
+
 def _pkghash_latest(repo_url: str, package: str) -> tuple[str, str] | None:
     import xml.etree.ElementTree as ET
 
@@ -9763,6 +9786,7 @@ def _pkghash_latest(repo_url: str, package: str) -> tuple[str, str] | None:
         import planner as P
 
     ns = "http://linux.duke.edu/metadata/common"
+    rpm_ns = "http://linux.duke.edu/metadata/rpm"
     root = ET.fromstring(P._fetch(repo_url.rstrip("/") + "/repodata/repomd.xml"))
     primary = next((d for d in root.findall("{http://linux.duke.edu/metadata/repo}data") if d.get("type") == "primary"), None)
     if primary is None:
@@ -9775,17 +9799,29 @@ def _pkghash_latest(repo_url: str, package: str) -> tuple[str, str] | None:
             for _event, element in ET.iterparse(stream, events=("end",)):
                 if element.tag != "{%s}package" % ns:
                     continue
-                name = element.findtext("{%s}name" % ns)
+                name = element.findtext("{%s}name" % ns) or ""
                 version = element.find("{%s}version" % ns)
                 loc = element.find("{%s}location" % ns)
                 arch = element.findtext("{%s}arch" % ns) or ""
-                if name == package and version is not None and loc is not None and loc.get("href"):
+                fmt = element.find("{%s}format" % ns)
+                src_name = ""
+                if fmt is not None:
+                    src_name = _sourcerpm_to_name(fmt.findtext("{%s}sourcerpm" % rpm_ns) or "")
+                if (
+                    version is not None
+                    and loc is not None
+                    and loc.get("href")
+                    and (name == package or src_name == package)
+                ):
                     evr = (version.get("epoch") or "0", version.get("ver") or "", version.get("rel") or "")
-                    if best is None or rpm.labelCompare(evr, best[0]) > 0:
+                    score = _pkghash_name_score(package, name)
+                    if best is None or rpm.labelCompare(evr, best[0]) > 0 or (
+                        rpm.labelCompare(evr, best[0]) == 0 and score > best[3]
+                    ):
                         label = "%s-%s-%s.%s" % (name, evr[1], evr[2], arch)
                         if evr[0] not in ("0", ""):
                             label = "%s:%s" % (evr[0], label)
-                        best = (evr, label, loc.get("href"))
+                        best = (evr, label, loc.get("href"), score)
                 element.clear()
         finally:
             stream.close()

@@ -537,6 +537,31 @@ def binary_name(arguments, source):
     return source + "-" + subname if subname else source
 
 
+def _expand_file_macros(line, arch):
+    lib = "/usr/lib64" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else "/usr/lib"
+    for macro, value in (
+        ("%{buildroot}", ""),
+        ("%{_libdir}", lib),
+        ("%{_bindir}", "/usr/bin"),
+        ("%{_sbindir}", "/usr/sbin"),
+        ("%{_libexecdir}", "/usr/libexec"),
+        ("%{_datadir}", "/usr/share"),
+        ("%{_includedir}", "/usr/include"),
+        ("%{_mandir}", "/usr/share/man"),
+        ("%{_infodir}", "/usr/share/info"),
+        ("%{_sysconfdir}", "/etc"),
+        ("%{_prefix}", "/usr"),
+        ("%{_exec_prefix}", "/usr"),
+        ("%{_sharedstatedir}", "/var/lib"),
+        ("%{_localstatedir}", "/var"),
+        ("%{_texmf_main}", "/usr/share/texlive/texmf-dist"),
+        ("%{_texmf_dist}", "/usr/share/texlive/texmf-dist"),
+    ):
+        if macro in line:
+            line = line.replace(macro, value)
+    return line
+
+
 def files_provides(expanded, source, arch):
     found = defaultdict(set)
     wide = "(64bit)" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else ""
@@ -546,7 +571,7 @@ def files_provides(expanded, source, arch):
             line = raw.strip()
             if not line or line.startswith("#") or line.startswith("%exclude"):
                 continue
-            line = re.sub(r"%\{_texmf_(?:main|dist)\}", "/usr/share/texlive/texmf-dist", line)
+            line = _expand_file_macros(line, arch)
             while True:
                 stripped = _RE_DIRECTIVE.sub("", line, count=1)
                 if stripped == line:
@@ -618,6 +643,9 @@ def _file_provides(found, name, path, wide):
             soname_glob = re.search(r"/(lib[A-Za-z0-9_+.-]*\.so\.\d+)\*$", path)
             if soname_glob:
                 found[name].add(soname_glob[1] + "()" + wide)
+            so_star = re.search(r"/(lib[A-Za-z0-9_+.-]+)\.so\.\*$", path)
+            if so_star:
+                found[name].add("glob:soname(%s)@%s" % (so_star[1], name))
 
     return found
 
@@ -1109,6 +1137,13 @@ class Resolver:
                     target = _norm(inner)
                     stems = {_norm(trimmed), _norm(trimmed.removeprefix("lib"))}
                     if any(len(stem) >= 3 and (stem in target or target in stem) for stem in stems) and provide_holds((have_op, have), op, want):
+                        found.add(source)
+        so_need = re.fullmatch(r"(lib[A-Za-z0-9_+.-]+)\.so\.\d+\(\)(?:\(64bit\))?", name)
+        if so_need and not found:
+            want_lib = so_need[1]
+            for source, patterns in self.globs.items():
+                for pattern, _base, _have_op, _have in patterns:
+                    if pattern == "soname(%s)" % want_lib:
                         found.add(source)
         perl = re.fullmatch(r"perl\(([A-Za-z0-9_:]+)\)", name)
         if perl and not found and not perl[1].startswith(":"):
@@ -1650,6 +1685,13 @@ class Planner:
                 unresolved |= result.unresolved
                 if result.owners == {spec.name}:
                     self.self_needs.add(spec.name)
+                    atom, op, want = split_atom(item)
+                    if atom:
+                        providers = self.resolver.spec_providers(_ISA.sub("", atom), op, want) - {spec.name}
+                        owners |= providers
+                        for owner in providers:
+                            self.edge_arches[(spec.name, owner)].add(arch)
+                            self.edge_reqs[(spec.name, owner)].add(item)
                 for owner in result.owners:
                     self.edge_arches[(spec.name, owner)].add(arch)
                     self.edge_reqs[(spec.name, owner)].add(item)
@@ -1769,6 +1811,7 @@ class Planner:
         finally:
             pool.shutdown(wait=True)
             self.dyn_pool.shutdown(wait=True)
+        self.narrow_probe(graph, seeds)
         keep, queue = set(), deque(name for name in seeds if name in graph)
         while queue:
             name = queue.popleft()
@@ -1793,6 +1836,177 @@ class Planner:
         for name, text in pin_notes.items():
             notes[name] = (notes[name] + ", " + text) if name in notes else text
         return Plan(layers, blocked, graph, notes, done, unresolved, dict(self.warnings), dict(self.bootstrap))
+
+    def narrow_probe(self, graph, seeds):
+        """Follow %oreon_bootstrap for a package that was only pulled in.
+
+        When the extra BuildRequires are not installable yet, and the bootstrap
+        build still provides what the other packages in the chain require, those
+        extra packages are not part of this chain. A package that was requested
+        directly keeps its full BuildRequires.
+        """
+        wanted = set(seeds)
+        for name in sorted(graph):
+            if name in wanted or str(name).endswith(BOOT):
+                continue
+            spec = self.specs.get(name) if hasattr(self.specs, "get") else None
+            if spec is None or getattr(spec, "error", None):
+                continue
+            if "bootstrap" not in getattr(spec, "flags", ()):
+                continue
+            extra = ["--with", "bootstrap"]
+            try:
+                full = self.own_requirements(spec)
+                boot = self.own_requirements(spec, extra=extra)
+            except PlanError:
+                continue
+            gap_fn = _handler(spec).gated_requires
+            gap = []
+            for arch in spec.arches:
+                for req in gap_fn(full.get(arch, ()), boot.get(arch, ())):
+                    if req not in gap:
+                        gap.append(req)
+            if not gap or not self._probe_fires(spec, gap):
+                continue
+            reqs = []
+            for _user, deps in graph.items():
+                if name in deps:
+                    reqs.extend(self.edge_reqs.get((show(_user), name), ()))
+            if not reqs:
+                continue
+            try:
+                if not self._boot_satisfies(spec, extra, reqs):
+                    continue
+            except PlanError:
+                continue
+            owners, keep_owners = set(), set()
+            for req in gap:
+                atom, op, want = split_atom(req)
+                if not atom or atom.startswith(("%", "(")):
+                    continue
+                owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+            if owners & wanted:
+                continue
+            for _arch, items in boot.items():
+                for req in items:
+                    atom, op, want = split_atom(req)
+                    if not atom or atom.startswith(("%", "(")):
+                        continue
+                    keep_owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+            before = set(graph[name])
+            graph[name] = {dep for dep in before if dep not in owners or dep in keep_owners}
+            try:
+                runtime = self._boot_runtime_owners(spec, extra)
+            except PlanError:
+                runtime = None
+            if runtime is not None:
+                records = self._boot_records(spec, extra)
+                for user in list(graph):
+                    for dep in list(graph[user]):
+                        if dep == name or dep in runtime or dep in graph[name]:
+                            continue
+                        dep_reqs = self.edge_reqs.get((show(user), dep), ())
+                        if dep_reqs and all(self._text_provided(records, req) for req in dep_reqs):
+                            graph[user].discard(dep)
+            if graph[name] == before:
+                continue
+            shown = sorted({split_atom(req)[0] for req in gap if split_atom(req)[0]})
+            text = "bootstrap build, not installable yet: " + ", ".join(shown[:8])
+            prev = self.fresh_notes.get(name)
+            self.fresh_notes[name] = (prev + ", " + text) if prev else text
+
+    def _probe_fires(self, spec, gap):
+        for req in gap:
+            atom, op, want = split_atom(req)
+            if not atom or atom.startswith(("%", "(")):
+                continue
+            atom = _ISA.sub("", atom)
+            for arch in spec.arches:
+                repo = self.repos.get(arch)
+                if repo is None:
+                    continue
+                if not self.resolver.served(repo, atom, op, want):
+                    return True
+                owners, _missing = self.resolver.repo_br_gaps(atom, op, want, arch)
+                if owners:
+                    return True
+        return False
+
+    def _boot_records(self, spec, extra):
+        cached = getattr(self, "_boot_record_cache", None)
+        if cached is None:
+            cached = {}
+            self._boot_record_cache = cached
+        key = (spec.name, tuple(extra))
+        if key in cached:
+            return cached[key]
+        arch = spec.arches[0] if spec.arches else "x86_64"
+        records = []
+        for record in self.tool.run(arch, Path(spec.path), ["-q", "--qf", _FMT], extra).split("\x1e"):
+            if not record.strip():
+                continue
+            head, _, tail = record.partition("\x1f")
+            bname, epoch, version, release = head.strip().split("\t")
+            provides = []
+            for line in tail.split("\x1d"):
+                parts = line.split()
+                if not parts:
+                    continue
+                provides.append((parts[0], parts[1] if len(parts) > 2 else "", parts[2] if len(parts) > 2 else ""))
+            records.append({"name": bname, "evr": (epoch, version, release), "provides": provides})
+        cached[key] = records
+        return records
+
+    def _boot_satisfies(self, spec, extra, reqs):
+        records = self._boot_records(spec, extra)
+        return all(self._text_provided(records, text) for text in reqs)
+
+    def _text_provided(self, records, text):
+        if text.startswith("("):
+            return False
+        name, op, want = split_atom(text)
+        if not name or name.startswith("%"):
+            return True
+        name = _ISA.sub("", name)
+        return any(self._record_provides(item, name, op, want) for item in records)
+
+    def _boot_runtime_owners(self, spec, extra):
+        cached = getattr(self, "_boot_runtime_cache", None)
+        if cached is None:
+            cached = {}
+            self._boot_runtime_cache = cached
+        key = (spec.name, tuple(extra))
+        if key in cached:
+            return cached[key]
+        fmt = "%{NAME}\x1f[%{REQUIRENAME}\x1c%{REQUIREFLAGS:depflags}\x1c%{REQUIREVERSION}\x1d]\x1e"
+        arch = spec.arches[0] if spec.arches else "x86_64"
+        owners = set()
+        for record in self.tool.run(arch, Path(spec.path), ["-q", "--qf", fmt], extra).split("\x1e"):
+            if not record.strip():
+                continue
+            _head, _, tail = record.partition("\x1f")
+            for line in tail.split("\x1d"):
+                parts = line.strip("\n").split("\x1c")
+                if len(parts) != 3 or not parts[0] or parts[0].startswith(("rpmlib(", "/")):
+                    continue
+                text = " ".join(part for part in (parts[0], parts[1].strip(), parts[2].strip()) if part)
+                atom, op, want = split_atom(text)
+                if not atom or atom.startswith(("%", "(")):
+                    continue
+                owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+        cached[key] = owners
+        return owners
+
+    def _record_provides(self, item, name, op, want):
+        if _ISA.sub("", item["name"]) == name and provide_holds(("=", item["evr"]), op, want):
+            return True
+        for prov, flag, version in item["provides"]:
+            if _ISA.sub("", prov) != name:
+                continue
+            have = evr_tuple(version) if version else None
+            if provide_holds((flag or None, have), op, want):
+                return True
+        return False
 
     def cabal_preflight(self, keep):
         store = self.specs
@@ -2295,10 +2509,53 @@ class Planner:
             trial.setdefault(name, set()).add(name + BOOT)
         return trial
 
+    def _runtime_fanout(self, name):
+        spec = self.specs.get(name)
+        if spec is None:
+            return set()
+        if not getattr(spec, "runtime", None) and spec.path and Path(spec.path).is_file():
+            spec.runtime = runtime_names(Path(spec.path).read_text(encoding="utf-8", errors="replace"))
+        found = set()
+        for req in getattr(spec, "runtime", ()) or ():
+            atom, _op, _ver = split_atom(req)
+            if atom:
+                found.add(atom)
+        return found
+
+    def _direct_provider_names(self, name):
+        spec = self.specs.get(name)
+        if spec is None:
+            return set()
+        found = set()
+        for _arch, reqs in self.own_requirements(spec).items():
+            for req in reqs:
+                atom, op, want = split_atom(req)
+                if not atom or atom.startswith(("%", "(")):
+                    continue
+                found |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+        return found
+
     def try_split(self, graph, members, option):
         trial = self.force_bootstrap(graph, members, option)
         if trial is None:
             return None
+        fanout = set()
+        for name in option:
+            fanout |= self._runtime_fanout(name)
+        if fanout:
+            direct_cache = {}
+            for node in list(trial):
+                if str(node).endswith(BOOT) or show(node) in option:
+                    continue
+                node_name = show(node)
+                direct = direct_cache.get(node_name)
+                if direct is None:
+                    direct = self._direct_provider_names(node_name)
+                    direct_cache[node_name] = direct
+                for dep in list(trial.get(node, ())):
+                    dep_name = show(dep)
+                    if dep_name in fanout and dep_name not in direct and dep_name not in option:
+                        trial[node].discard(dep)
         boots = {name + BOOT for name in option}
         part = {key: value for key, value in trial.items() if key in members or key in boots}
         if all(len(piece) == 1 for piece in tarjan(part)):
