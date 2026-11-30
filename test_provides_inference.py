@@ -17,6 +17,9 @@ class StemMatch(unittest.TestCase):
     def test_unrelated_devel_does_not_match(self):
         self.assertFalse(P._stem_match("zlib-devel", "soundtouch"))
 
+    def test_seatd_devel_matches_libseat(self):
+        self.assertTrue(P._stem_match("seatd-devel", "libseat"))
+
 
 class FilesProvides(unittest.TestCase):
     def test_qt6_cmake_glob_yields_prefix_glob(self):
@@ -48,6 +51,22 @@ class FilesProvides(unittest.TestCase):
         keys = set().union(*found.values()) if found else set()
         self.assertIn("glob:pkgconfig(opencore-amr??)@opencore-amr-devel", keys)
         self.assertTrue(fnmatch.fnmatchcase("opencore-amrnb", "opencore-amr??"))
+
+    def test_filelist_devel_adds_pkgconfig_and_cmake_globs(self):
+        found = P.files_provides(
+            "%files -f %{_builddir}/%{name}.files\n\n%files devel -f %{_builddir}/%{name}-devel.files\n",
+            "hyprutils", "x86_64")
+        self.assertIn("glob:pkgconfig(*)@hyprutils-devel", found["hyprutils-devel"])
+        self.assertIn("glob:cmake(*)@hyprutils-devel", found["hyprutils-devel"])
+        main = found.get("hyprutils", set())
+        self.assertFalse(any(item.startswith(("glob:pkgconfig", "glob:cmake")) for item in main))
+
+    def test_filelist_without_devel_adds_globs_to_main(self):
+        found = P.files_provides(
+            "%files -f %{_builddir}/%{name}.files\n",
+            "tomlplusplus", "x86_64")
+        self.assertIn("glob:pkgconfig(*)@tomlplusplus", found["tomlplusplus"])
+        self.assertIn("glob:cmake(*)@tomlplusplus", found["tomlplusplus"])
 
 
 if __name__ == "__main__":

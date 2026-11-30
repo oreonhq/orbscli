@@ -231,11 +231,16 @@ def scan_spec(root, name):
                     provides[current].append([tokens[0], "", ""])
     text = []
     for section in P._RE_SECTION.finditer(raw):
-        target = P.binary_name(expand(section[1], macros), rpm_name)
+        args = expand(section[1], macros)
+        target = P.binary_name(args, rpm_name)
         if "%" in target:
             continue
         body = "\n".join(expand(line, macros) for line in section[2].split("\n"))
-        text.append("%files -n " + target + "\n" + body + "\n")
+        flag = ""
+        match = re.search(r"(?:^|\s)-f\s+(\S+)", args)
+        if match:
+            flag = " -f " + match[1]
+        text.append("%files -n " + target + flag + "\n" + body + "\n")
     files = P.files_provides("".join(text), rpm_name, "x86_64") if text else {}
     version = macros.get("version", "")
     version = version if version and "%" not in version else "\x00"

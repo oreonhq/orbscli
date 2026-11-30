@@ -603,10 +603,39 @@ def _expand_file_macros(line, arch, source=None):
     return line
 
 
+def _filelist_flag(arguments):
+    try:
+        words = shlex.split(arguments)
+    except ValueError:
+        words = arguments.split()
+    if "-f" in words:
+        pos = words.index("-f")
+        if pos + 1 < len(words):
+            return words[pos + 1]
+    return ""
+
+
+def _filelist_role(path, source, has_devel):
+    if not path:
+        return ""
+    base = path.rsplit("/", 1)[-1]
+    if "%{" in base:
+        base = base.replace("%{name}", source).replace("%{NAME}", source)
+    if base == source + "-devel.files":
+        return "devel"
+    if base == source + ".files":
+        return "runtime" if has_devel else "all"
+    return ""
+
+
 def files_provides(expanded, source, arch):
     found = defaultdict(set)
     wide = "(64bit)" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else ""
-    for section in _RE_SECTION.finditer(expanded):
+    sections = list(_RE_SECTION.finditer(expanded))
+    flags = [_filelist_flag(section[1]) for section in sections]
+    has_devel = any(_filelist_role(flag, source, True) == "devel" for flag in flags)
+    lib = "/usr/lib64" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else "/usr/lib"
+    for section, flag in zip(sections, flags):
         name = binary_name(section[1], source)
         for raw in section[2].splitlines():
             line = raw.strip()
@@ -621,6 +650,10 @@ def files_provides(expanded, source, arch):
             first = next((token for token in line.split() if token.startswith("/")), None)
             for path in brace_expand(first) if first else ():
                 _file_provides(found, name, path, wide)
+        role = _filelist_role(flag, source, has_devel)
+        if role in ("devel", "all"):
+            _file_provides(found, name, lib + "/pkgconfig/*.pc", wide)
+            found[name].add("glob:cmake(*)@%s" % name)
     return found
 
 
@@ -1020,6 +1053,7 @@ def _stem_match(base, inner):
     trimmed = re.sub(r"^(qt\d)-qt", r"\1", re.sub(r"-(devel|libs|static)$", "", base or ""))
     target = _norm(inner)
     stems = {_norm(trimmed), _norm(trimmed.removeprefix("lib"))}
+    stems.update(stem[:-1] for stem in list(stems) if len(stem) >= 4 and stem.endswith("d"))
     return any(len(stem) >= 3 and (stem in target or target in stem) for stem in stems)
 
 
