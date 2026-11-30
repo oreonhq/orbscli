@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import click
+import httpx
 
 try:
     from . import planner as P
@@ -163,13 +165,17 @@ def _buildroot_group(ctx, _param, value):
     return value
 
 
-def common(func):
+def common(func, release_required=True):
+    release_kw = {"required": release_required}
+    if not release_required:
+        release_kw["help"] = (
+            "Release directory name. Required when a pull request changes more than one release.")
     options = [
         click.option("--buildroot-group", envvar="ORBSCLI_BUILDROOT_GROUP", default="buildsys-build",
                      show_default=True, expose_value=False, callback=_buildroot_group,
                      help="Comps group the chain's buildroot installs; chain specs that update its "
                           "install closure build first. Empty to disable."),
-        click.option("--release", "release", required=True),
+        click.option("--release", "release", **release_kw),
         click.option("--spec-root", type=click.Path(file_okay=False, path_type=Path)),
         click.option("--repo-base", envvar="ORBSCLI_REPO_BASE", default="https://repo-us.oreonhq.com"),
         click.option("--arch", "arch", default="x86_64,aarch64", show_default=True),
@@ -187,7 +193,7 @@ def common(func):
     return func
 
 
-def selection(func):
+def selection(func, with_pr=False):
     options = [
         click.option("--packages", "packages_blob",
                      help="Only these packages (and what the planner must build first). Does not pull every bumped package."),
@@ -200,20 +206,207 @@ def selection(func):
         click.option("--also-bumped", is_flag=True,
                      help="With --packages/--failed-chain/--pushed, also seed every package newer than the repo."),
     ]
+    if with_pr:
+        options.insert(2, click.option(
+            "--pr", "pr_number", type=click.IntRange(min=1),
+            help="Open pull request on oreonhq/rpm-specfiles. "
+                 "Pass --release when it changes more than one release."))
     for option in reversed(options):
         func = option(func)
     return func
+
+
+
+SPEC_GITHUB_REPO = "oreonhq/rpm-specfiles"
+_PR_SKIP = {"groups", ".github", ".cursor", ".git"}
+
+
+def _github_token():
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+
+def _is_not_found(err):
+    text = (err or "").lower()
+    return "404" in text or "not found" in text
+
+
+def _json_pages(text):
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        items = []
+        index = 0
+        length = len(text)
+        while index < length:
+            while index < length and text[index].isspace():
+                index += 1
+            if index >= length:
+                break
+            data, end = decoder.raw_decode(text, index)
+            if isinstance(data, list):
+                items.extend(data)
+            else:
+                items.append(data)
+            index = end
+        return items
+    if isinstance(data, list):
+        return data
+    return [data]
+
+
+def _gh_ready():
+    gh = shutil.which("gh")
+    if not gh:
+        return None
+    try:
+        run = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if run.returncode != 0 or not (run.stdout or "").strip():
+        return None
+    return gh
+
+
+def _gh_api(path, paginate=False):
+    gh = _gh_ready()
+    if not gh:
+        return None, "gh unavailable"
+    command = [gh, "api"]
+    if paginate:
+        command.append("--paginate")
+    command.append(path)
+    try:
+        run = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    if run.returncode != 0:
+        text = (run.stderr or run.stdout or "").strip()
+        return None, text or "gh api failed"
+    try:
+        return _json_pages(run.stdout), ""
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def _github_rest(path, paginate=False):
+    token = _github_token()
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "orbscli",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    url = "https://api.github.com/" + path.lstrip("/")
+    if paginate and "?" not in url:
+        url += "?per_page=100"
+    items = []
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True, headers=headers) as client:
+            while url:
+                response = client.get(url)
+                if response.status_code == 404:
+                    return None, "404"
+                response.raise_for_status()
+                data = response.json()
+                if not paginate:
+                    return data, ""
+                if isinstance(data, list):
+                    items.extend(data)
+                else:
+                    items.append(data)
+                url = (response.links.get("next") or {}).get("url")
+        return items, ""
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else 0
+        if status == 404:
+            return None, "404"
+        return None, str(exc)
+    except httpx.HTTPError as exc:
+        return None, str(exc)
+
+
+def _github_get(path, paginate=False):
+    data, err = _gh_api(path, paginate=paginate)
+    if data is not None:
+        return data, ""
+    if _gh_ready() and _is_not_found(err):
+        return None, "404"
+    return _github_rest(path, paginate=paginate)
+
+
+def packages_by_release(filenames):
+    out = {}
+    for name in filenames:
+        parts = Path(str(name).replace("\\", "/")).parts
+        if len(parts) < 3:
+            continue
+        release, pkg = parts[0], parts[1]
+        if release in _PR_SKIP or release.startswith(".") or pkg.startswith("."):
+            continue
+        names = out.setdefault(release, [])
+        if pkg not in names:
+            names.append(pkg)
+    return out
+
+
+def choose_pr_release(by_release, release, number):
+    if not by_release:
+        raise click.ClickException("Pull request %d does not change any packages." % number)
+    releases = sorted(by_release)
+    if release:
+        if release not in by_release:
+            raise click.ClickException(
+                "Pull request %d has no packages in release %s (found: %s)."
+                % (number, release, ", ".join(releases)))
+        return release, list(by_release[release])
+    if len(releases) > 1:
+        raise click.UsageError(
+            "Pull request %d changes more than one release (%s); pass --release <name>."
+            % (number, ", ".join(releases)))
+    return releases[0], list(by_release[releases[0]])
+
+
+def packages_from_pr(number, release):
+    path = "repos/%s/pulls/%d" % (SPEC_GITHUB_REPO, number)
+    data, err = _github_get(path, paginate=False)
+    if data is None:
+        if _is_not_found(err):
+            raise click.ClickException("Pull request %d was not found in %s." % (number, SPEC_GITHUB_REPO))
+        raise click.ClickException("Could not read pull request %d: %s" % (number, err or "unknown error"))
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    if (data.get("state") or "").lower() != "open":
+        label = "merged" if data.get("merged") else (data.get("state") or "closed")
+        raise click.ClickException("Pull request %d is not open (%s)." % (number, label))
+    files, err = _github_get(path + "/files", paginate=True)
+    if files is None:
+        raise click.ClickException("Could not read files for pull request %d: %s" % (number, err or "unknown error"))
+    names = []
+    for row in files:
+        if isinstance(row, dict):
+            if row.get("filename"):
+                names.append(row["filename"])
+            if row.get("previous_filename"):
+                names.append(row["previous_filename"])
+        elif isinstance(row, str):
+            names.append(row)
+    return choose_pr_release(packages_by_release(names), release, number)
 
 
 def expand_bumped_wanted(exact, wanted, also_bumped):
     return bool((not exact and not wanted) or also_bumped)
 
 
-def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed):
+def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed, pr_names=None):
     names = None
     exact = False
-    if sum(bool(x) for x in (packages_blob, packages_file, chain_id, pushed)) > 1:
-        raise click.UsageError("Choose one of --packages, --packages-file, --failed-chain, --pushed.")
+    if sum(bool(x) for x in (packages_blob, packages_file, chain_id, pushed, pr_names)) > 1:
+        raise click.UsageError("Choose one of --packages, --packages-file, --failed-chain, --pushed, --pr.")
     if packages_file:
         names = cli.parse_package_blob(packages_file.read_text(encoding="utf-8"))
         exact = True
@@ -234,6 +427,9 @@ def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
     elif pushed:
         repo_root = Path(__file__).resolve().parent.parent
         names = cli._chain_seed_names(cli._git_changed_spec_paths(repo_root, ctx.root, True))
+        exact = True
+    elif pr_names is not None:
+        names = list(pr_names)
         exact = True
     if names is None:
         names = list(ctx.names)
@@ -355,12 +551,22 @@ def register(cli_group, cli):
         """Plan a build chain."""
 
     def chain_command(**kw):
+        pr_names = None
+        if kw.get("pr_number"):
+            if sum(bool(x) for x in (kw.get("packages_blob"), kw.get("packages_file"),
+                                     kw.get("chain_id"), kw.get("pushed"))) > 0:
+                raise click.UsageError(
+                    "Choose one of --packages, --packages-file, --failed-chain, --pushed, --pr.")
+            release, pr_names = packages_from_pr(kw["pr_number"], kw.get("release"))
+            kw["release"] = release
+        elif not kw.get("release"):
+            raise click.UsageError("Missing option '--release'.")
         ctx = Context(cli, kw["release"], kw["spec_root"], kw["repo_base"], _arches(kw["arch"]),
                       kw["side_tag"], kw["jobs"], kw["refresh"], repo_branch=kw.get("repo_branch") or "")
         if kw.get("drop_side_tag_built") and not kw.get("side_tag"):
             raise click.UsageError("--drop-side-tag-built needs --side-tag")
         seeds, wanted, exact = pick_seeds(cli, ctx, kw["packages_blob"], kw["packages_file"], kw["groups"],
-                                          kw["chain_id"], kw["pushed"])
+                                          kw["chain_id"], kw["pushed"], pr_names)
         requested = list(seeds)
         expand_bumped = expand_bumped_wanted(exact, wanted, kw.get("also_bumped"))
         if expand_bumped:
@@ -458,7 +664,7 @@ def register(cli_group, cli):
             click.option("--verbose", is_flag=True),
         ]):
             func = option(func)
-        return selection(common(func))
+        return selection(common(func, release_required=False), with_pr=True)
 
     @grp_plan.command("chain")
     @chain_options
