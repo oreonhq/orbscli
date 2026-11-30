@@ -1,3 +1,4 @@
+from pathlib import Path
 import unittest
 
 import planner as P
@@ -96,6 +97,37 @@ class IsaProvides(unittest.TestCase):
         self.assertEqual(resolver.spec_providers("g++(x86-64)", None, None), {"gcc"})
         self.assertEqual(resolver.spec_providers("gcc-c++", None, None), {"gcc"})
         self.assertEqual(resolver.spec_providers("gcc-c++(x86-64)", None, None), {"gcc"})
+
+
+
+class IsaScanProvides(unittest.TestCase):
+    def test_isa_provide_is_not_a_bare_name(self):
+        import tempfile
+        import scan as S
+        raw = (
+            "Name: cmocka\nVersion: 1\nRelease: 1\nSummary: t\nLicense: MIT\n"
+            "%package devel\nSummary: d\n"
+            "Provides: libcmocka-devel%{?_isa} = %{version}-%{release}\n"
+            "%description\n.\n%description devel\n.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "cmocka"
+            pkg.mkdir()
+            (pkg / "cmocka.spec").write_text(raw)
+            S.HOST = dict(S.FIXED)
+            data = S.scan_spec(root, "cmocka")
+        if isinstance(data, dict):
+            binaries = data.get("binaries") or data.get("spec", {}).get("binaries")
+        else:
+            binaries = data.binaries
+        names = []
+        for item in binaries or []:
+            for entry in item.get("provides") or []:
+                names.append(entry[0] if not isinstance(entry, str) else entry)
+        self.assertIn("libcmocka-devel(x86-64)", names)
+        self.assertIn("libcmocka-devel(aarch-64)", names)
+        self.assertNotIn("libcmocka-devel", names)
 
 
 if __name__ == "__main__":

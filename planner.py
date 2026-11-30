@@ -100,6 +100,7 @@ def provide_holds(entry, op, want):
 
 _ATOM = re.compile(r"^(\S+?)(?:\s*(<=|>=|==|=|<|>)\s*(\S+))?$")
 _ISA = re.compile(r"\((?:x86-64|aarch-64|x86-32|ppc-64|s390-64|riscv-64)\)$")
+_ISA_SUFFIXES = ("(x86-64)", "(aarch-64)", "(x86-32)", "(ppc-64)", "(s390-64)", "(riscv-64)")
 
 
 def provide_keys(name):
@@ -1109,6 +1110,13 @@ class Resolver:
         self._add(bname, spec.name, exact, evr)
         for name, op, version in binary["provides"]:
             self._add(name, spec.name, op, evr_tuple(version) if op else None)
+            bare = _ISA.sub("", name)
+            if bare != name:
+                evr = evr_tuple(version) if op else None
+                for suffix in _ISA_SUFFIXES:
+                    other = bare + suffix
+                    if other != name:
+                        self._add(other, spec.name, op, evr)
         for item in binary.get("files", ()):
             if evr and item.startswith(("cmake(", "pkgconfig(", "glob:cmake(", "glob:pkgconfig(")):
                 self._add(item, spec.name, "=", evr)

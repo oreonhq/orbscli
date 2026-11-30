@@ -221,14 +221,20 @@ def scan_spec(root, name):
                     provides[rpm_name].append(["mvn-artifact(" + aid + ")", "", ""])
             continue
         if line[:9].lower() == "provides:" and current:
+            colored = bool(re.search(r"%\{\??_isa\}", line))
             for piece in expand(line[9:], macros).split(","):
                 tokens = piece.split()
                 if not tokens or "%" in tokens[0]:
                     continue
-                if len(tokens) >= 3 and tokens[1] in _OPS:
-                    provides[current].append([tokens[0], tokens[1], tokens[2]])
+                if colored:
+                    names = [P._ISA.sub("", tokens[0]) + suffix for suffix in P._ISA_SUFFIXES]
                 else:
-                    provides[current].append([tokens[0], "", ""])
+                    names = [tokens[0]]
+                for item in names:
+                    if len(tokens) >= 3 and tokens[1] in _OPS:
+                        provides[current].append([item, tokens[1], tokens[2]])
+                    else:
+                        provides[current].append([item, "", ""])
     text = []
     for section in P._RE_SECTION.finditer(raw):
         args = expand(section[1], macros)
