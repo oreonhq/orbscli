@@ -2718,13 +2718,28 @@ class Planner:
                 continue
             waiting.add(node)
             stack.extend(dep for dep in graph.get(node, ()) if dep not in waiting)
+
+        def predecessors(nodes):
+            seen = set()
+            pending = list(nodes)
+            while pending:
+                node = pending.pop()
+                if node in seen:
+                    continue
+                seen.add(node)
+                pending.extend(graph.get(node, ()))
+            return seen
+
+        head_from = {h: predecessors([h]) for h in dict.fromkeys(heads)}
+        stale_from = {h: predecessors([h]) for h in dict.fromkeys(stale_heads)}
+        late_from = {h: predecessors([h]) for h in dict.fromkeys(late_heads)}
         for key in graph:
             if key not in first:
-                graph[key].update(heads)
+                graph[key].update(h for h in heads if key not in head_from[h])
             if key not in stale_first:
-                graph[key].update(stale_heads)
+                graph[key].update(h for h in stale_heads if key not in stale_from[h])
             if key not in first and key not in stale_first and key not in waiting:
-                graph[key].update(late_heads)
+                graph[key].update(h for h in late_heads if key not in late_from[h])
 
     def handler_needs_bootstrap(self, name):
         spec = self.specs[name]
