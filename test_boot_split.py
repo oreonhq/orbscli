@@ -62,3 +62,93 @@ class BootDepOk(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitAhead(unittest.TestCase):
+    def _planner(self, specs, gaps, alt, edge_reqs, satisfied):
+        class Store(dict):
+            def __contains__(self, name):
+                return dict.__contains__(self, name)
+
+            def done(self, name, repos):
+                return False
+
+        class Fake:
+            done = set()
+            force = set()
+            repos = {}
+            bootstrap = {}
+            edge_reqs = edge_reqs
+            specs = Store(specs)
+            split_ahead = P.Planner.split_ahead
+            force_bootstrap = P.Planner.force_bootstrap
+            _boot_dep_ok = P.Planner._boot_dep_ok
+
+            def handler_needs_bootstrap(self, name):
+                return name in gaps
+
+            def bootstrap_gap_owners(self, name):
+                return set(gaps.get(name, ()))
+
+            def alt_owners(self, name):
+                return set(alt.get(name, ()))
+
+            def _boot_satisfies(self, spec, extra, reqs):
+                return all(item in satisfied for item in reqs)
+
+        return Fake()
+
+    def test_dependents_use_boot_while_final_waits(self):
+        class Spec:
+            flags = ("bootstrap",)
+            path = "ucx.spec"
+
+        planner = self._planner(
+            {"ucx": Spec(), "rocm-hip": Spec(), "openmpi": Spec()},
+            {"ucx": {"rocm-hip"}},
+            {"ucx": set()},
+            {("openmpi", "ucx"): ("ucx-devel",)},
+            {"ucx-devel"},
+        )
+        P.has_switch = lambda spec: True
+        P.alt_args = lambda spec: ["--with", "bootstrap"]
+        graph = {
+            "rocm-hip": set(),
+            "ucx": {"rocm-hip"},
+            "openmpi": {"ucx"},
+        }
+        notes, reasons = {}, {}
+        planner.split_ahead(graph, reasons, notes)
+        self.assertIn("ucx#boot", graph)
+        self.assertIn("ucx#boot", graph["openmpi"])
+        self.assertNotIn("ucx", graph["openmpi"])
+        self.assertIn("rocm-hip", graph["ucx"])
+        self.assertIn("ucx#boot", graph["ucx"])
+        self.assertEqual(graph["rocm-hip"], set())
+        self.assertIn("ucx", planner.bootstrap)
+        self.assertTrue(notes.get("ucx"))
+
+    def test_feature_requirer_waits_for_final(self):
+        class Spec:
+            flags = ("bootstrap",)
+            path = "ucx.spec"
+
+        planner = self._planner(
+            {"ucx": Spec(), "rocm-hip": Spec(), "openmpi": Spec(), "needsrocm": Spec()},
+            {"ucx": {"rocm-hip"}},
+            {"ucx": set()},
+            {("openmpi", "ucx"): ("ucx-devel",), ("needsrocm", "ucx"): ("ucx-rocm",)},
+            {"ucx-devel"},
+        )
+        P.has_switch = lambda spec: True
+        P.alt_args = lambda spec: ["--with", "bootstrap"]
+        graph = {
+            "rocm-hip": set(),
+            "ucx": {"rocm-hip"},
+            "openmpi": {"ucx"},
+            "needsrocm": {"ucx"},
+        }
+        planner.split_ahead(graph, {}, {})
+        self.assertIn("ucx#boot", graph["openmpi"])
+        self.assertIn("ucx", graph["needsrocm"])
+        self.assertNotIn("ucx#boot", graph["needsrocm"])

@@ -2255,6 +2255,46 @@ class Planner:
         self.split_self(graph, reasons, notes)
         self.split_multi(graph, reasons, notes)
         self.split_unmet(graph, reasons, notes)
+        self.split_ahead(graph, reasons, notes)
+
+
+    def split_ahead(self, graph, reasons, notes):
+        for name in sorted(show(node) for node in list(graph)):
+            if name not in graph or name + BOOT in graph or name in self.bootstrap:
+                continue
+            if name not in self.specs or not alt_args(self.specs[name]):
+                continue
+            if not self.handler_needs_bootstrap(name):
+                continue
+            if not has_switch(self.specs[name]):
+                continue
+            gap_owners = self.bootstrap_gap_owners(name) & set(graph)
+            if not gap_owners:
+                continue
+            owners = self.alt_owners(name)
+            if owners is None:
+                continue
+            if gap_owners & set(owners):
+                continue
+            trial = self.force_bootstrap(graph, set(graph), [name])
+            if trial is None:
+                continue
+            extra = alt_args(self.specs[name])
+            for user in list(trial):
+                if show(user) == name or name + BOOT not in trial[user]:
+                    continue
+                reqs = self.edge_reqs.get((show(user), name), ())
+                try:
+                    ok = (not reqs) or self._boot_satisfies(self.specs[name], extra, reqs)
+                except PlanError:
+                    ok = False
+                if not ok:
+                    trial[user].discard(name + BOOT)
+                    trial[user].add(name)
+            graph.clear()
+            graph.update(trial)
+            self.bootstrap[name] = extra
+            notes[name] = "listed twice, the first build bootstraps itself while its BuildRequires do not resolve"
 
     def split_unmet(self, graph, reasons, notes):
         for name in sorted(show(node) for node in graph):
