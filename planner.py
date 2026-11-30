@@ -99,6 +99,24 @@ def provide_holds(entry, op, want):
 
 _ATOM = re.compile(r"^(\S+?)(?:\s*(<=|>=|==|=|<|>)\s*(\S+))?$")
 _ISA = re.compile(r"\((?:x86-64|aarch-64|x86-32|ppc-64|s390-64|riscv-64)\)$")
+_ISA_SUFFIXES = ("(x86-64)", "(aarch-64)", "(x86-32)", "(ppc-64)", "(s390-64)", "(riscv-64)")
+
+
+def provide_keys(name):
+    if not name or "(" in name:
+        return (name,)
+    return (name,) + tuple(name + suffix for suffix in _ISA_SUFFIXES)
+
+
+def repo_entries(repo, name, op=None, want=None):
+    out = []
+    for key in provide_keys(name):
+        for entry in repo.provides.get(key, ()):
+            if op is None and want is None:
+                out.append(entry)
+            elif provide_holds(entry, op, want):
+                out.append(entry)
+    return out
 
 
 def split_atom(text):
@@ -537,6 +555,16 @@ def binary_name(arguments, source):
     return source + "-" + subname if subname else source
 
 
+def _add_cmake(found, name, module):
+    if not module:
+        return
+    key = "cmake(%s)" % module
+    found[name].add(key)
+    lower = "cmake(%s)" % module.lower()
+    if lower != key:
+        found[name].add(lower)
+
+
 def _expand_file_macros(line, arch):
     lib = "/usr/lib64" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else "/usr/lib"
     for macro, value in (
@@ -556,6 +584,14 @@ def _expand_file_macros(line, arch):
         ("%{_localstatedir}", "/var"),
         ("%{_texmf_main}", "/usr/share/texlive/texmf-dist"),
         ("%{_texmf_dist}", "/usr/share/texlive/texmf-dist"),
+        ("%{_qt6_libdir}", lib),
+        ("%{_qt6_archdatadir}", lib + "/qt6"),
+        ("%{_qt6_bindir}", lib + "/qt6/bin"),
+        ("%{_qt6_plugindir}", lib + "/qt6/plugins"),
+        ("%{_qt6_qmldir}", lib + "/qt6/qml"),
+        ("%{_qt6_headerdir}", "/usr/include/qt6"),
+        ("%{_qt6_includedir}", "/usr/include/qt6"),
+        ("%{_qt6_datadir}", "/usr/share/qt6"),
     ):
         if macro in line:
             line = line.replace(macro, value)
@@ -624,19 +660,19 @@ def _file_provides(found, name, path, wide):
                 found[name].add("texdir(%s)" % tex_dir[1])
             cmake = re.search(r"/([A-Za-z0-9_+.-]+?)(?:-c|C)onfig\.cmake$", path)
             if cmake:
-                found[name].add("cmake(%s)" % cmake[1])
+                _add_cmake(found, name, cmake[1])
             directory = re.search(r"/cmake/([A-Za-z0-9_+.-]+)/?$", path)
             if directory and literal:
-                found[name].add("cmake(%s)" % directory[1])
+                _add_cmake(found, name, directory[1])
                 bare = re.sub(r"-\d[\d.]*$", "", directory[1])
                 if bare != directory[1]:
-                    found[name].add("cmake(%s)" % bare)
+                    _add_cmake(found, name, bare)
             versioned = re.search(r"/cmake/([A-Za-z0-9_+.-]+?)-\*/?$", path)
             if versioned:
-                found[name].add("cmake(%s)" % versioned[1])
+                _add_cmake(found, name, versioned[1])
             globbed = re.search(r"/cmake/([A-Za-z0-9_+.-]+)/(?:\*|[^/]*\*[^/]*\.cmake|[^/]*[Cc]onfig[^/]*\.cmake)$", path)
             if globbed:
-                found[name].add("cmake(%s)" % globbed[1])
+                _add_cmake(found, name, globbed[1])
             soname = re.search(r"/(lib[A-Za-z0-9_+.-]*\.so\.\d+)$", path)
             if soname and literal:
                 found[name].add(soname[1] + "()" + wide)
@@ -1139,12 +1175,11 @@ class Resolver:
             for source, patterns in self.globs.items():
                 for pattern, base, have_op, have in patterns:
                     wild = pattern[len(kind):-1]
-                    if not wild or wild == "*" or not pattern.startswith(kind) or not fnmatch.fnmatchcase(inner, wild):
+                    if not wild or wild == "*" or not pattern.startswith(kind):
                         continue
-                    trimmed = re.sub(r"^(qt\d)-qt", r"\1", re.sub(r"-(devel|libs|static)$", "", base))
-                    target = _norm(inner)
-                    stems = {_norm(trimmed), _norm(trimmed.removeprefix("lib"))}
-                    if any(len(stem) >= 3 and (stem in target or target in stem) for stem in stems) and provide_holds((have_op, have), op, want):
+                    if not fnmatch.fnmatchcase(inner.lower(), wild.lower()) and not fnmatch.fnmatchcase(inner, wild):
+                        continue
+                    if provide_holds((have_op, have), op, want):
                         found.add(source)
         so_need = re.fullmatch(r"(lib[A-Za-z0-9_+.-]+)\.so\.\d+\(\)(?:\(64bit\))?", name)
         if so_need and not found:
@@ -1191,7 +1226,7 @@ class Resolver:
 
     def repo_br_gaps(self, name, op, want, arch):
         repo = self.repos[arch]
-        entries = [entry for entry in repo.provides.get(name, ()) if provide_holds(entry, op, want)]
+        entries = repo_entries(repo, name, op, want)
         owners, missing, seen = set(), set(), set()
 
         def note(wanted, rop, rwant, *, virtual_only=False):
@@ -1247,11 +1282,11 @@ class Resolver:
                         if any(item[0] in interp for item in repo.requires.get(binary, ()))}
             repo._base_modules = modules & bins
         bins = repo._base_modules
-        entries = [entry for entry in repo.provides.get(name, ()) if provide_holds(entry, op, want)]
+        entries = repo_entries(repo, name, op, want)
         return bool(entries) and all(len(entry) > 2 and entry[2] in bins for entry in entries)
 
     def served(self, repo, name, op, want):
-        entries = [entry for entry in repo.provides.get(name, ()) if provide_holds(entry, op, want)]
+        entries = repo_entries(repo, name, op, want)
         if not entries:
             return False
         abis = [entry[1] for entry in repo.provides.get("python(abi)", ()) if entry[1]]
