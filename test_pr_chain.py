@@ -60,5 +60,48 @@ class ChoosePrRelease(unittest.TestCase):
         self.assertIn("does not change any packages", str(raised.exception))
 
 
+
+class EvrLabel(unittest.TestCase):
+    def test_omits_zero_epoch(self):
+        self.assertEqual(plancmd.evr_label(("0", "1.6.0", "1.oreon11")), "1.6.0-1.oreon11")
+
+    def test_keeps_nonzero_epoch(self):
+        self.assertEqual(plancmd.evr_label((1, "2.0", "3")), "1:2.0-3")
+
+
+class FakeSpecs:
+    def __init__(self, evrs):
+        self._evrs = evrs
+
+    def evr(self, name):
+        evr = self._evrs.get(name)
+        if evr is None:
+            return None, name, "missing"
+        return evr, name, ""
+
+
+class FakeRepo:
+    def __init__(self, sources):
+        self.sources = sources
+
+
+class OmittedPublished(unittest.TestCase):
+    def test_reports_selected_package_already_in_the_repo(self):
+        evr = ("0", "1.6.0", "1.oreon11")
+        specs = FakeSpecs({"zstd": evr, "icu": evr})
+        repos = {"x86_64": FakeRepo({"zstd": {evr}, "icu": {evr}})}
+        found = plancmd.omitted_published(
+            ["zstd", "icu"], {"icu"}, set(), specs, repos, ["x86_64"])
+        self.assertEqual(found, [("zstd", "already published at 1.6.0-1.oreon11")])
+
+    def test_skips_held_back_packages(self):
+        evr = ("0", "1.0", "1")
+        specs = FakeSpecs({"rust": evr})
+        repos = {"x86_64": FakeRepo({"rust": {evr}})}
+        found = plancmd.omitted_published(
+            ["rust"], set(), {"rust"}, specs, repos, ["x86_64"])
+        self.assertEqual(found, [])
+
+
 if __name__ == "__main__":
     unittest.main()

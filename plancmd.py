@@ -278,6 +278,8 @@ def _gh_api(path, paginate=False):
     command = [gh, "api"]
     if paginate:
         command.append("--paginate")
+        if "?" not in path:
+            path = path + "?per_page=100"
     command.append(path)
     try:
         run = subprocess.run(command, capture_output=True, text=True, timeout=120)
@@ -383,9 +385,17 @@ def packages_from_pr(number, release):
     if (data.get("state") or "").lower() != "open":
         label = "merged" if data.get("merged") else (data.get("state") or "closed")
         raise click.ClickException("Pull request %d is not open (%s)." % (number, label))
+    sha = ""
+    head = data.get("head") if isinstance(data, dict) else None
+    if isinstance(head, dict):
+        sha = head.get("sha") or ""
     files, err = _github_get(path + "/files", paginate=True)
     if files is None:
         raise click.ClickException("Could not read files for pull request %d: %s" % (number, err or "unknown error"))
+    if len(files) >= 3000:
+        raise click.ClickException(
+            "Pull request %d lists 3000 files, which is the GitHub files API cap; the package list may be incomplete."
+            % number)
     names = []
     for row in files:
         if isinstance(row, dict):
@@ -395,7 +405,94 @@ def packages_from_pr(number, release):
                 names.append(row["previous_filename"])
         elif isinstance(row, str):
             names.append(row)
-    return choose_pr_release(packages_by_release(names), release, number)
+    chosen_release, packages = choose_pr_release(packages_by_release(names), release, number)
+    return chosen_release, packages, sha
+
+
+def evr_label(evr):
+    if not evr:
+        return ""
+    epoch, version, release = evr
+    if epoch not in (None, "", 0, "0"):
+        return "%s:%s-%s" % (epoch, version, release)
+    return "%s-%s" % (version, release)
+
+
+def omitted_published(requested, in_chain, blocked, specs, repos, arches, done=()):
+    found = []
+    for name in requested:
+        if name in in_chain or name in blocked:
+            continue
+        order = published_order(specs, repos, arches, name)
+        if order == 0 or name in done:
+            evr, _rpm_name, _error = specs.evr(name)
+            label = evr_label(evr)
+            text = "already published at " + label if label else "already published"
+            found.append((name, text))
+    return found
+
+
+def _spec_git_checkout():
+    repo_root = Path(__file__).resolve().parent.parent
+    choices = [repo_root / "rpm-specfiles", Path.cwd()]
+    choices.extend(Path.cwd().resolve().parents)
+    seen = set()
+    for path in choices:
+        path = path.resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        if (path / ".git").exists() and any(path.glob("oreon-*")):
+            return path
+    return None
+
+
+def _pr_worktree(checkout, number, sha):
+    dest = checkout.parent / "chains" / ("pr-%d" % number)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ref = "refs/remotes/origin/pr/%d" % number
+    fetch = subprocess.run(
+        ["git", "fetch", "origin", "pull/%d/head:%s" % (number, ref)],
+        cwd=checkout, capture_output=True, text=True)
+    if fetch.returncode != 0:
+        fetch = subprocess.run(
+            ["git", "fetch", "https://github.com/%s" % SPEC_GITHUB_REPO,
+             "pull/%d/head:%s" % (number, ref)],
+            cwd=checkout, capture_output=True, text=True)
+    if fetch.returncode != 0:
+        raise click.ClickException(
+            "Could not fetch pull request %d: %s" % (number, (fetch.stderr or fetch.stdout or "git fetch failed").strip()))
+    target = sha or ref
+    if dest.is_dir() and (dest / ".git").exists():
+        current = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dest, capture_output=True, text=True)
+        if sha and current.returncode == 0 and current.stdout.strip() == sha:
+            return dest
+        moved = subprocess.run(["git", "checkout", "--detach", target], cwd=dest, capture_output=True, text=True)
+        if moved.returncode != 0:
+            raise click.ClickException(
+                "Could not update the pull request %d checkout: %s" % (number, (moved.stderr or moved.stdout or "").strip()))
+        return dest
+    added = subprocess.run(
+        ["git", "worktree", "add", "--detach", str(dest), target],
+        cwd=checkout, capture_output=True, text=True)
+    if added.returncode != 0:
+        raise click.ClickException(
+            "Could not check out pull request %d: %s" % (number, (added.stderr or added.stdout or "").strip()))
+    return dest
+
+
+def prepare_pr_spec_root(number, sha, release):
+    checkout = _spec_git_checkout()
+    if checkout is None:
+        raise click.ClickException(
+            "Could not find the rpm-specfiles git checkout to read pull request %d." % number)
+    tree = _pr_worktree(checkout, number, sha)
+    root = tree / release
+    if not root.is_dir():
+        raise click.ClickException("Pull request %d has no %s directory." % (number, release))
+    click.echo("Planning pull request %d from %s" % (number, tree), err=True)
+    return root
+
 
 
 def expand_bumped_wanted(exact, wanted, also_bumped):
@@ -466,12 +563,13 @@ def report_blocked(plan, ctx, limit=0):
         click.echo("%d more are blocked behind those." % cascaded, err=True)
 
 
-def write_blockers(path, plan, ctx):
+def write_blockers(path, plan, ctx, published=()):
     rows = []
     for name, reasons in sorted(plan.blocked.items()):
         rows.append({"package": P.show(name), "group": ctx.group_of.get(P.show(name), "misc"), "reasons": reasons})
     Path(path).write_text(json.dumps({"blocked": rows, "notes": plan.notes, "warnings": plan.warnings,
-                                     "bootstrap_first_build_args": plan.bootstrap},
+                                     "bootstrap_first_build_args": plan.bootstrap,
+                                     "published": [{"package": name, "reason": text} for name, text in published]},
                                      indent=1) + "\n", encoding="utf-8")
 
 
@@ -557,8 +655,10 @@ def register(cli_group, cli):
                                      kw.get("chain_id"), kw.get("pushed"))) > 0:
                 raise click.UsageError(
                     "Choose one of --packages, --packages-file, --failed-chain, --pushed, --pr.")
-            release, pr_names = packages_from_pr(kw["pr_number"], kw.get("release"))
+            release, pr_names, pr_sha = packages_from_pr(kw["pr_number"], kw.get("release"))
             kw["release"] = release
+            if not kw.get("spec_root"):
+                kw["spec_root"] = prepare_pr_spec_root(kw["pr_number"], pr_sha, release)
         elif not kw.get("release"):
             raise click.UsageError("Missing option '--release'.")
         ctx = Context(cli, kw["release"], kw["spec_root"], kw["repo_base"], _arches(kw["arch"]),
@@ -606,11 +706,21 @@ def register(cli_group, cli):
                     ", ".join("%s(%d)" % (g, len(v)) for g, v in sorted(gneeds.items())) or "-"))
             (folder / "INDEX.txt").write_text("\n".join(index) + "\n", encoding="utf-8")
             click.echo("\n".join(index), err=True)
+        in_chain = [P.show(n) for layer in layers for n in layer]
+        chain_names = set(in_chain)
+        blocked_names = set(plan.blocked) | {P.show(name) for name in plan.blocked}
+        published = omitted_published(
+            requested, chain_names, blocked_names, ctx.specs, ctx.repos, ctx.arches,
+            getattr(plan, "done", ())) if exact else []
         if kw["blockers"]:
-            write_blockers(kw["blockers"], plan, ctx)
+            write_blockers(kw["blockers"], plan, ctx, published)
         if plan.blocked:
             click.echo("Not in the chain, %d packages:" % len(plan.blocked), err=True)
             report_blocked(plan, ctx, limit=0 if kw["verbose"] else 25)
+        if published:
+            click.echo("Already published, %d packages:" % len(published), err=True)
+            for name, reason in published:
+                click.echo("%s %s" % (name, reason), err=True)
         for name, note in sorted(plan.notes.items()):
             click.echo("%s %s" % (name, note), err=True)
         for name, items in sorted(plan.warnings.items()):
@@ -620,7 +730,6 @@ def register(cli_group, cli):
             for group, names in sorted(needs.items()):
                 click.echo("Needs group %s first for: %s" % (group, ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")),
                            err=True)
-        in_chain = [P.show(n) for layer in layers for n in layer]
         unknown = sorted({name for name in in_chain if name not in ctx.specs})
         if unknown:
             raise click.ClickException(
@@ -640,13 +749,31 @@ def register(cli_group, cli):
                     "in the chain but already published: %s" % (", ".join(missing) or "-", ", ".join(stale) or "-"))
             click.echo("Self-check passed: chain set == bumped set (%d packages)"
                        % len(set(name for name in in_chain if name in ctx.specs)), err=True)
+        if exact:
+            accounted = chain_names | blocked_names | {name for name, _reason in published}
+            leftover = [name for name in requested if name not in accounted]
+            if leftover:
+                raise click.ClickException(
+                    "Self-check failed: selected packages with no chain entry, held-back reason, or published reason: %s"
+                    % ", ".join(leftover))
+            click.echo(
+                "Self-check passed: every selected package is in the chain, held back, or already published (%d packages)"
+                % len(requested), err=True)
         if not text:
+            if exact and published:
+                click.echo("%d layers, %d builds, %d held back, %d already published." % (
+                    len(layers), sum(len(layer) for layer in layers), len(plan.blocked), len(published)), err=True)
+                return
             raise click.ClickException("Nothing to build.")
         if kw["output"]:
             kw["output"].write_text(text + "\n", encoding="utf-8")
         click.echo(text)
-        click.echo("%d layers, %d builds, %d held back." % (len(layers), sum(len(layer) for layer in layers),
-                                                           len(plan.blocked)), err=True)
+        if exact:
+            click.echo("%d layers, %d builds, %d held back, %d already published." % (
+                len(layers), sum(len(layer) for layer in layers), len(plan.blocked), len(published)), err=True)
+        else:
+            click.echo("%d layers, %d builds, %d held back." % (len(layers), sum(len(layer) for layer in layers),
+                                                               len(plan.blocked)), err=True)
         if plan.blocked and kw["strict"]:
             sys.exit(2)
 
