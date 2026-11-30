@@ -786,7 +786,7 @@ class Tooling:
 
 
 _FMT = ("%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\x1f[%{PROVIDENAME} %{PROVIDEFLAGS:depflags} "
-        "%{PROVIDEVERSION}\x1d]\x1e")
+        "%{PROVIDEVERSION}\x1d]\x1f[%{REQUIRENAME}\x1c%{REQUIREFLAGS:depflags}\x1c%{REQUIREVERSION}\x1d]\x1e")
 
 
 def spec_flags(raw):
@@ -889,17 +889,25 @@ def read_spec(tool, name, arches, head=None, light=None):
             for record in tool.run(arch, path, ["-q", "--qf", _FMT]).split("\x1e"):
                 if not record.strip():
                     continue
-                entry_head, _, tail = record.partition("\x1f")
+                entry_head, _, rest = record.partition("\x1f")
+                prov_tail, _, req_tail = rest.partition("\x1f")
                 bname, epoch, version, release = entry_head.strip().split("\t")
                 item = binaries.setdefault(bname, {"name": bname, "evr": [epoch, version, release],
-                                                   "provides": [], "files": []})
-                for line in tail.split("\x1d"):
+                                                   "provides": [], "files": [], "requires": []})
+                for line in prov_tail.split("\x1d"):
                     parts = line.split()
                     if not parts:
                         continue
                     entry = [parts[0], parts[1] if len(parts) > 2 else "", parts[2] if len(parts) > 2 else ""]
                     if entry not in item["provides"]:
                         item["provides"].append(entry)
+                for item_req in req_tail.split("\x1d"):
+                    parts = item_req.strip("\n").split("\x1c")
+                    if len(parts) != 3 or not parts[0] or parts[0].startswith(("rpmlib(", "/")):
+                        continue
+                    entry = [parts[0], parts[1].strip(), parts[2].strip()]
+                    if entry not in item["requires"]:
+                        item["requires"].append(entry)
         if light is not None:
             spec.chain_deps = list(light.chain_deps)
             for item in light.binaries:
@@ -1176,7 +1184,7 @@ class Resolver:
                 return Resolution(False, gaps, set())
             return Resolution()
         if mine:
-            return Resolution(False, mine | self.spec_runtime(mine, arch), set())
+            return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
         if owners:
             return Resolution(False, owners, set())
         return Resolution(False, set(), {text.strip()})
@@ -1257,22 +1265,56 @@ class Resolver:
                 return True
         return False
 
-    def spec_runtime(self, owners, arch):
+    def _binary_provides(self, binary, name):
+        if _ISA.sub("", binary.get("name") or "") == name:
+            return True
+        for entry in binary.get("provides") or ():
+            if entry and _ISA.sub("", entry[0]) == name:
+                return True
+        return False
+
+    def _runtime_reqs(self, spec, needed):
+        if spec is None:
+            return ()
+        reqs, seen = [], set()
+        for binary in getattr(spec, "binaries", None) or ():
+            if needed and not self._binary_provides(binary, needed):
+                continue
+            for entry in binary.get("requires") or ():
+                if isinstance(entry, str):
+                    text = entry
+                else:
+                    text = " ".join(part for part in entry if part)
+                if text and text not in seen:
+                    seen.add(text)
+                    reqs.append(text)
+        if reqs or needed:
+            return reqs
+        if not getattr(spec, "runtime", None) and spec.path and Path(spec.path).is_file():
+            spec.runtime = runtime_names(Path(spec.path).read_text(encoding="utf-8", errors="replace"))
+        return getattr(spec, "runtime", ()) or ()
+
+    def spec_runtime(self, owners, arch, needed=None):
         repo = self.repos[arch]
-        out, queue = set(), sorted(owners)
+        out = set()
+        needed_name = _ISA.sub("", needed) if needed else None
+        queue = [(source, needed_name) for source in sorted(owners)]
+        seen = set(queue)
         while queue:
-            source = queue.pop()
+            source, atom = queue.pop()
             spec = self.specs.get(source) if hasattr(self.specs, "get") else None
-            if spec is not None and not spec.runtime and spec.path and Path(spec.path).is_file():
-                spec.runtime = runtime_names(Path(spec.path).read_text(encoding="utf-8", errors="replace"))
-            for req in getattr(spec, "runtime", ()) or ():
+            for req in self._runtime_reqs(spec, atom):
                 rname, rop, rver = split_atom(req)
                 if not rname or self.served(repo, rname, rop, rver):
                     continue
-                for dep in sorted(self.spec_providers(_ISA.sub("", rname), rop, rver) & self.chain):
-                    if dep != source and dep not in out and dep not in owners:
+                rneed = _ISA.sub("", rname)
+                for dep in sorted(self.spec_providers(rneed, rop, rver) & self.chain):
+                    if dep != source and dep not in owners:
                         out.add(dep)
-                        queue.append(dep)
+                    key = (dep, rneed)
+                    if dep != source and key not in seen:
+                        seen.add(key)
+                        queue.append(key)
         return out
 
     def _bins(self, name, owners):
@@ -1942,15 +1984,22 @@ class Planner:
         for record in self.tool.run(arch, Path(spec.path), ["-q", "--qf", _FMT], extra).split("\x1e"):
             if not record.strip():
                 continue
-            head, _, tail = record.partition("\x1f")
+            head, _, rest = record.partition("\x1f")
+            prov_tail, _, req_tail = rest.partition("\x1f")
             bname, epoch, version, release = head.strip().split("\t")
             provides = []
-            for line in tail.split("\x1d"):
+            for line in prov_tail.split("\x1d"):
                 parts = line.split()
                 if not parts:
                     continue
                 provides.append((parts[0], parts[1] if len(parts) > 2 else "", parts[2] if len(parts) > 2 else ""))
-            records.append({"name": bname, "evr": (epoch, version, release), "provides": provides})
+            requires = []
+            for item_req in req_tail.split("\x1d"):
+                parts = item_req.strip("\n").split("\x1c")
+                if len(parts) != 3 or not parts[0] or parts[0].startswith(("rpmlib(", "/")):
+                    continue
+                requires.append((parts[0], parts[1].strip(), parts[2].strip()))
+            records.append({"name": bname, "evr": (epoch, version, release), "provides": provides, "requires": requires})
         cached[key] = records
         return records
 

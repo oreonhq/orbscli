@@ -343,15 +343,23 @@ class SpecStore:
             for record in out.split("\x1e"):
                 if not record.strip():
                     continue
-                head, _, tail = record.partition("\x1f")
+                head, _, rest = record.partition("\x1f")
+                prov_tail, _, req_tail = rest.partition("\x1f")
                 bname = head.strip().split("\t")[0]
-                item = found.setdefault(bname, {"name": bname, "evr": None, "provides": [], "files": []})
-                for line in tail.split("\x1d"):
+                item = found.setdefault(bname, {"name": bname, "evr": None, "provides": [], "files": [], "requires": []})
+                for line in prov_tail.split("\x1d"):
                     parts = line.split()
                     if parts:
                         entry = [parts[0], parts[1] if len(parts) > 2 else "", parts[2] if len(parts) > 2 else ""]
                         if entry not in item["provides"]:
                             item["provides"].append(entry)
+                for item_req in req_tail.split("\x1d"):
+                    parts = item_req.strip("\n").split("\x1c")
+                    if len(parts) != 3 or not parts[0] or parts[0].startswith(("rpmlib(", "/")):
+                        continue
+                    entry = [parts[0], parts[1].strip(), parts[2].strip()]
+                    if entry not in item["requires"]:
+                        item["requires"].append(entry)
             old = {item["name"]: item for item in light.binaries}
             for bname, item in found.items():
                 if bname in old:
