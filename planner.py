@@ -202,11 +202,14 @@ class Resolution:
     repo_ok: bool = True
     owners: set = field(default_factory=set)
     unresolved: set = field(default_factory=set)
+    gap_reqs: dict = field(default_factory=dict)
 
     def merge(self, other):
         self.repo_ok = self.repo_ok and other.repo_ok
         self.owners |= other.owners
         self.unresolved |= other.unresolved
+        for owner, reqs in other.gap_reqs.items():
+            self.gap_reqs.setdefault(owner, set()).update(reqs)
 
 
 def _conjunction_clauses(node):
@@ -1231,9 +1234,9 @@ class Resolver:
         owners = self.spec_providers(_ISA.sub("", name), op, want)
         mine = owners & self.chain
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
-            gaps, _missing = self.repo_br_gaps(name, op, want, arch)
+            gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
             if gaps:
-                return Resolution(False, gaps, set())
+                return Resolution(False, gaps, set(), gap_reqs)
             return Resolution()
         if mine:
             return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
@@ -1245,6 +1248,13 @@ class Resolver:
         repo = self.repos[arch]
         entries = repo_entries(repo, name, op, want)
         owners, missing, seen = set(), set(), set()
+        gap_reqs = {}
+
+        def require_text(wanted, rop, rwant):
+            if rop and rwant is not None and rwant[1]:
+                version = rwant[1] if not rwant[2] else "%s-%s" % (rwant[1], rwant[2])
+                return "%s %s %s" % (wanted, rop, version)
+            return wanted
 
         def note(wanted, rop, rwant, *, virtual_only=False):
             if virtual_only and "(" not in wanted:
@@ -1255,12 +1265,27 @@ class Resolver:
             found = self.spec_providers(rname, rop, rwant)
             if found:
                 owners.update(found)
+                text = require_text(wanted, rop, rwant)
+                for source in found:
+                    gap_reqs.setdefault(source, set()).add(text)
             elif not virtual_only:
                 if rop and rwant is not None and rwant[1]:
                     missing.add("%s %s %s" % (wanted, rop, rwant[1]))
                 else:
                     missing.add(wanted)
             return False
+
+        def unserved_virtuals(binary):
+            found = []
+            for wanted, rop, rwant in repo.requires.get(binary, ()):
+                if not wanted or wanted.startswith(("rpmlib(", "/")):
+                    continue
+                if "(" not in wanted:
+                    continue
+                rname = _ISA.sub("", wanted)
+                if not self.served(repo, rname, rop, rwant):
+                    found.append((wanted, rop, rwant))
+            return found
 
         for entry in entries:
             binary = entry[2] if len(entry) > 2 and entry[2] else name
@@ -1274,17 +1299,24 @@ class Resolver:
                 if not note(wanted, rop, rwant):
                     continue
                 rname = _ISA.sub("", wanted)
+                providers = []
+                seen_bins = set()
                 for pe in (e for e in repo.provides.get(rname, ()) if provide_holds(e, rop, rwant)):
                     pbin = pe[2] if len(pe) > 2 and pe[2] else rname
-                    for w2, op2, want2 in repo.requires.get(pbin, ()):
-                        if not w2 or w2.startswith(("rpmlib(", "/")):
-                            continue
+                    if pbin in seen_bins:
+                        continue
+                    seen_bins.add(pbin)
+                    providers.append(pbin)
+                if providers and any(not unserved_virtuals(pbin) for pbin in providers):
+                    continue
+                for pbin in providers:
+                    for w2, op2, want2 in unserved_virtuals(pbin):
                         key2 = (w2, op2, want2)
                         if key2 in seen:
                             continue
                         seen.add(key2)
                         note(w2, op2, want2, virtual_only=True)
-        return owners, missing
+        return owners, missing, gap_reqs
 
     def base_only(self, repo, name, op, want):
         """A Python module provided only by the base branch, which a side-tag buildroot does not see."""
@@ -1794,13 +1826,19 @@ class Planner:
                         providers = self.resolver.spec_providers(_ISA.sub("", atom), op, want) - {spec.name}
                         owners |= providers
                         for owner in providers:
-                            self.edge_arches[(spec.name, owner)].add(arch)
-                            self.edge_reqs[(spec.name, owner)].add(item)
+                            self._edge(spec.name, owner, arch, item, result)
                 for owner in result.owners:
-                    self.edge_arches[(spec.name, owner)].add(arch)
-                    self.edge_reqs[(spec.name, owner)].add(item)
+                    self._edge(spec.name, owner, arch, item, result)
         owners.discard(spec.name)
         return owners, unresolved
+
+    def _edge(self, name, owner, arch, item, result):
+        self.edge_arches[(name, owner)].add(arch)
+        reqs = result.gap_reqs.get(owner)
+        if reqs:
+            self.edge_reqs[(name, owner)].update(reqs)
+        else:
+            self.edge_reqs[(name, owner)].add(item)
 
     def prepare(self, name):
         store = self.specs
@@ -2032,7 +2070,7 @@ class Planner:
                     continue
                 if not self.resolver.served(repo, atom, op, want):
                     return True
-                owners, _missing = self.resolver.repo_br_gaps(atom, op, want, arch)
+                owners, _missing, _gap_reqs = self.resolver.repo_br_gaps(atom, op, want, arch)
                 if owners:
                     return True
         return False
@@ -2577,7 +2615,7 @@ class Planner:
                     continue
                 if not self.resolver.served(repo, atom, op, want):
                     return True
-                owners, _missing = self.resolver.repo_br_gaps(atom, op, want, arch)
+                owners, _missing, _gap_reqs = self.resolver.repo_br_gaps(atom, op, want, arch)
                 if owners:
                     return True
         return False
