@@ -1701,10 +1701,7 @@ class Planner:
     def prepare(self, name):
         store = self.specs
         if store.done(name, self.repos) and name not in self.force:
-            if self.stale(name):
-                self.fresh_notes[name] = "spec changed after the last published build, rebuilding to pick it up"
-            else:
-                return None
+            return None
         spec = store.load(name)
         self.resolver.refresh(spec)
         if self.dynamic and spec.dynamic and not spec.error:
