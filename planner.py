@@ -100,13 +100,21 @@ def provide_holds(entry, op, want):
 
 _ATOM = re.compile(r"^(\S+?)(?:\s*(<=|>=|==|=|<|>)\s*(\S+))?$")
 _ISA = re.compile(r"\((?:x86-64|aarch-64|x86-32|ppc-64|s390-64|riscv-64)\)$")
-_ISA_SUFFIXES = ("(x86-64)", "(aarch-64)", "(x86-32)", "(ppc-64)", "(s390-64)", "(riscv-64)")
 
 
 def provide_keys(name):
-    if not name or "(" in name:
+    if not name:
         return (name,)
-    return (name,) + tuple(name + suffix for suffix in _ISA_SUFFIXES)
+    bare = _ISA.sub("", name)
+    if bare != name:
+        return (name, bare)
+    return (name,)
+
+
+def names_provide(provided, required):
+    if provided == required:
+        return True
+    return provided == _ISA.sub("", required) and provided != required
 
 
 def repo_entries(repo, name, op=None, want=None):
@@ -1100,7 +1108,7 @@ class Resolver:
         self.owned[spec.name].append(("b", bname))
         self._add(bname, spec.name, exact, evr)
         for name, op, version in binary["provides"]:
-            self._add(_ISA.sub("", name), spec.name, op, evr_tuple(version) if op else None)
+            self._add(name, spec.name, op, evr_tuple(version) if op else None)
         for item in binary.get("files", ()):
             if evr and item.startswith(("cmake(", "pkgconfig(", "glob:cmake(", "glob:pkgconfig(")):
                 self._add(item, spec.name, "=", evr)
@@ -1177,9 +1185,10 @@ class Resolver:
 
     def spec_providers(self, name, op, want):
         found = set()
-        for source, have_op, have in self.table.get(name, ()):
-            if provide_holds((have_op, have), op, want):
-                found.add(source)
+        for key in provide_keys(name):
+            for source, have_op, have in self.table.get(key, ()):
+                if provide_holds((have_op, have), op, want):
+                    found.add(source)
         crate = re.fullmatch(r"crate\(([^/)]+)(?:/([^)]+))?\)", name)
         if crate:
             stem, feature = crate.groups()
@@ -1262,10 +1271,12 @@ class Resolver:
 
     def atom(self, text, arch):
         name, op, want = split_atom(text)
-        if not name or name.startswith("%"):
-            return Resolution()
+        if not name:
+            return Resolution(False, set(), {text.strip()}) if text.strip() else Resolution()
+        if name.startswith("%"):
+            return Resolution(False, set(), {text.strip()})
         repo = self.repos[arch]
-        owners = self.spec_providers(_ISA.sub("", name), op, want)
+        owners = self.spec_providers(name, op, want)
         mine = owners & self.chain
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
             gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
@@ -1293,10 +1304,9 @@ class Resolver:
         def note(wanted, rop, rwant, *, virtual_only=False):
             if virtual_only and "(" not in wanted:
                 return False
-            rname = _ISA.sub("", wanted)
-            if self.served(repo, rname, rop, rwant):
+            if self.served(repo, wanted, rop, rwant):
                 return True
-            found = self.spec_providers(rname, rop, rwant)
+            found = self.spec_providers(wanted, rop, rwant)
             if found:
                 owners.update(found)
                 text = require_text(wanted, rop, rwant)
@@ -1316,8 +1326,7 @@ class Resolver:
                     continue
                 if "(" not in wanted:
                     continue
-                rname = _ISA.sub("", wanted)
-                if not self.served(repo, rname, rop, rwant):
+                if not self.served(repo, wanted, rop, rwant):
                     found.append((wanted, rop, rwant))
             return found
 
@@ -1332,11 +1341,10 @@ class Resolver:
                 seen.add(key)
                 if not note(wanted, rop, rwant):
                     continue
-                rname = _ISA.sub("", wanted)
                 providers = []
                 seen_bins = set()
-                for pe in (e for e in repo.provides.get(rname, ()) if provide_holds(e, rop, rwant)):
-                    pbin = pe[2] if len(pe) > 2 and pe[2] else rname
+                for pe in (e for e in repo_entries(repo, wanted, rop, rwant)):
+                    pbin = pe[2] if len(pe) > 2 and pe[2] else wanted
                     if pbin in seen_bins:
                         continue
                     seen_bins.add(pbin)
@@ -1384,10 +1392,10 @@ class Resolver:
         return False
 
     def _binary_provides(self, binary, name):
-        if _ISA.sub("", binary.get("name") or "") == name:
+        if names_provide(binary.get("name") or "", name):
             return True
         for entry in binary.get("provides") or ():
-            if entry and _ISA.sub("", entry[0]) == name:
+            if entry and names_provide(entry[0], name):
                 return True
         return False
 
@@ -1415,7 +1423,7 @@ class Resolver:
     def spec_runtime(self, owners, arch, needed=None):
         repo = self.repos[arch]
         out = set()
-        needed_name = _ISA.sub("", needed) if needed else None
+        needed_name = needed or None
         queue = [(source, needed_name) for source in sorted(owners)]
         seen = set(queue)
         while queue:
@@ -1425,11 +1433,10 @@ class Resolver:
                 rname, rop, rver = split_atom(req)
                 if not rname or self.served(repo, rname, rop, rver):
                     continue
-                rneed = _ISA.sub("", rname)
-                for dep in sorted(self.spec_providers(rneed, rop, rver) & self.chain):
+                for dep in sorted(self.spec_providers(rname, rop, rver) & self.chain):
                     if dep != source and dep not in owners:
                         out.add(dep)
-                    key = (dep, rneed)
+                    key = (dep, rname)
                     if dep != source and key not in seen:
                         seen.add(key)
                         queue.append(key)
@@ -1441,7 +1448,7 @@ class Resolver:
             spec = self.specs.get(source) if hasattr(self.specs, "get") else None
             for binary in getattr(spec, "binaries", ()) or ():
                 bname = binary["name"]
-                if bname == name or any(_ISA.sub("", item[0]) == name for item in binary["provides"]):
+                if names_provide(bname, name) or any(names_provide(item[0], name) for item in binary["provides"]):
                     found.append(bname)
         return found
 
@@ -1489,7 +1496,7 @@ class Resolver:
 
     def _repo_satisfies_all(self, name, clauses, arch):
         repo = self.repos[arch]
-        for entry in repo.provides.get(name, ()):
+        for entry in repo_entries(repo, name):
             if all(provide_holds(entry, op, want) for _n, op, want in clauses):
                 return True
         return False
@@ -1508,9 +1515,10 @@ class Resolver:
                     other[0] == item[0] and other[3] == "default" for other in self.rust.get(stem, []))]
             return {item[0] for item in chosen}
         owners = set()
-        for source, have_op, have in self.table.get(name, ()):
-            if self._provide_holds_all((have_op, have), clauses):
-                owners.add(source)
+        for key in provide_keys(name):
+            for source, have_op, have in self.table.get(key, ()):
+                if self._provide_holds_all((have_op, have), clauses):
+                    owners.add(source)
         return owners
 
     def _evr_holds_all(self, evr, clauses):
@@ -1729,7 +1737,7 @@ class Planner:
                     return False
             else:
                 cname, op, want = split_atom(text)
-                if owner not in self.resolver.spec_providers(_ISA.sub("", cname), op, want):
+                if owner not in self.resolver.spec_providers(cname, op, want):
                     return False
         return True
 
@@ -1857,7 +1865,7 @@ class Planner:
                     self.self_needs.add(spec.name)
                     atom, op, want = split_atom(item)
                     if atom:
-                        providers = self.resolver.spec_providers(_ISA.sub("", atom), op, want) - {spec.name}
+                        providers = self.resolver.spec_providers(atom, op, want) - {spec.name}
                         owners |= providers
                         for owner in providers:
                             self._edge(spec.name, owner, arch, item, result)
@@ -2061,7 +2069,7 @@ class Planner:
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith(("%", "(")):
                     continue
-                owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+                owners |= self.resolver.spec_providers(atom, op, want)
             if owners & wanted:
                 continue
             for _arch, items in boot.items():
@@ -2069,7 +2077,7 @@ class Planner:
                     atom, op, want = split_atom(req)
                     if not atom or atom.startswith(("%", "(")):
                         continue
-                    keep_owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+                    keep_owners |= self.resolver.spec_providers(atom, op, want)
             before = set(graph[name])
             graph[name] = {dep for dep in before if dep not in owners or dep in keep_owners}
             try:
@@ -2097,7 +2105,6 @@ class Planner:
             atom, op, want = split_atom(req)
             if not atom or atom.startswith(("%", "(")):
                 continue
-            atom = _ISA.sub("", atom)
             for arch in spec.arches:
                 repo = self.repos.get(arch)
                 if repo is None:
@@ -2150,8 +2157,7 @@ class Planner:
             return False
         name, op, want = split_atom(text)
         if not name or name.startswith("%"):
-            return True
-        name = _ISA.sub("", name)
+            return False
         return any(self._record_provides(item, name, op, want) for item in records)
 
     def _boot_runtime_owners(self, spec, extra):
@@ -2177,15 +2183,15 @@ class Planner:
                 atom, op, want = split_atom(text)
                 if not atom or atom.startswith(("%", "(")):
                     continue
-                owners |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+                owners |= self.resolver.spec_providers(atom, op, want)
         cached[key] = owners
         return owners
 
     def _record_provides(self, item, name, op, want):
-        if _ISA.sub("", item["name"]) == name and provide_holds(("=", item["evr"]), op, want):
+        if names_provide(item["name"], name) and provide_holds(("=", item["evr"]), op, want):
             return True
         for prov, flag, version in item["provides"]:
-            if _ISA.sub("", prov) != name:
+            if not names_provide(prov, name):
                 continue
             have = evr_tuple(version) if version else None
             if provide_holds((flag or None, have), op, want):
@@ -2374,10 +2380,9 @@ class Planner:
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith(("%", "(")):
                     continue
-                key = _ISA.sub("", atom)
-                if not self.resolver.served(repo, key, op, want):
+                if not self.resolver.served(repo, atom, op, want):
                     continue
-                for entry in repo.provides.get(key, ()):
+                for entry in repo_entries(repo, atom, op, want):
                     binary = entry[2] if len(entry) > 2 else None
                     source = repo.binaries.get(binary) if binary else None
                     if source == name or binary == name or key == name:
@@ -2393,7 +2398,7 @@ class Planner:
                 for wanted, rop, rwant in repo.requires.get(binary, ()):
                     if not wanted or wanted.startswith(("rpmlib(", "/")):
                         continue
-                    if owner in self.resolver.spec_providers(_ISA.sub("", wanted), rop, rwant):
+                    if owner in self.resolver.spec_providers(wanted, rop, rwant):
                         return True
         return False
 
@@ -2408,7 +2413,7 @@ class Planner:
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith("%"):
                     continue
-                found |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+                found |= self.resolver.spec_providers(atom, op, want)
         return found
 
     def split_multi(self, graph, reasons, notes):
@@ -2760,7 +2765,7 @@ class Planner:
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith(("%", "(")):
                     continue
-                found |= self.resolver.spec_providers(_ISA.sub("", atom), op, want)
+                found |= self.resolver.spec_providers(atom, op, want)
         return found
 
     def try_split(self, graph, members, option):

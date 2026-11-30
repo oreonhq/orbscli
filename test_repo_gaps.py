@@ -12,7 +12,10 @@ class FakeResolver:
         return bool(P.repo_entries(repo, name, op, want))
 
     def spec_providers(self, name, op, want):
-        return set(self._providers.get(name, ()))
+        found = set()
+        for key in P.provide_keys(name):
+            found.update(self._providers.get(key, ()))
+        return found
 
     repo_br_gaps = P.Resolver.repo_br_gaps
 
@@ -45,6 +48,54 @@ class RepoBrGaps(unittest.TestCase):
         self.assertEqual(owners, {"zstd"})
         self.assertEqual(missing, set())
         self.assertEqual(gap_reqs, {"zstd": {"pkgconfig(libzstd)"}})
+
+
+
+class IsaProvides(unittest.TestCase):
+    def test_bare_name_does_not_match_an_isa_provide(self):
+        self.assertEqual(P.provide_keys("g++"), ("g++",))
+        self.assertEqual(P.provide_keys("g++(x86-64)"), ("g++(x86-64)", "g++"))
+        repo = P.Repo()
+        repo.provides["g++(x86-64)"] = [("=", ("0", "16.2.0", "14"), "gcc-c++")]
+        self.assertEqual(P.repo_entries(repo, "g++"), [])
+        self.assertTrue(P.repo_entries(repo, "g++(x86-64)"))
+
+    def test_isa_name_matches_a_bare_provide(self):
+        repo = P.Repo()
+        repo.provides["gcc-c++"] = [("=", ("0", "16.2.0", "14"), "gcc-c++")]
+        self.assertTrue(P.repo_entries(repo, "gcc-c++"))
+        self.assertTrue(P.repo_entries(repo, "gcc-c++(x86-64)"))
+
+    def test_atom_reports_bare_gxx_as_unmet(self):
+        repo = P.Repo()
+        repo.provides["g++(x86-64)"] = [("=", ("0", "16.2.0", "14"), "gcc-c++")]
+        repo.provides["gcc-c++"] = [("=", ("0", "16.2.0", "14"), "gcc-c++")]
+        repo.provides["gcc-c++(x86-64)"] = [("=", ("0", "16.2.0", "14"), "gcc-c++")]
+        resolver = P.Resolver({}, {"x86_64": repo}, ["x86_64"])
+        resolver.chain = set()
+        got = resolver.atom("g++", "x86_64")
+        self.assertEqual(got.unresolved, {"g++"})
+        self.assertFalse(got.repo_ok)
+        got = resolver.atom("gcc-c++", "x86_64")
+        self.assertFalse(got.unresolved)
+        self.assertTrue(got.repo_ok)
+
+    def test_in_tree_isa_provide_does_not_cover_the_bare_name(self):
+        class Spec:
+            name = "gcc"
+            error = None
+            binaries = [{
+                "name": "gcc-c++",
+                "evr": ("0", "16.2.0", "14"),
+                "provides": [("g++(x86-64)", "=", "16.2.0-14")],
+                "files": [],
+                "requires": [],
+            }]
+        resolver = P.Resolver({"gcc": Spec()}, {"x86_64": P.Repo()}, ["x86_64"])
+        self.assertEqual(resolver.spec_providers("g++", None, None), set())
+        self.assertEqual(resolver.spec_providers("g++(x86-64)", None, None), {"gcc"})
+        self.assertEqual(resolver.spec_providers("gcc-c++", None, None), {"gcc"})
+        self.assertEqual(resolver.spec_providers("gcc-c++(x86-64)", None, None), {"gcc"})
 
 
 if __name__ == "__main__":
