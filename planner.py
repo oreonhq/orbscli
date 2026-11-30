@@ -2637,22 +2637,50 @@ class Planner:
         self.bootstrap[base] = alt_args(self.specs[base])
         return node
 
+    def chain_br_providers(self, name, graph=None):
+        spec = self.specs.get(name) if hasattr(self.specs, "get") else None
+        if spec is None:
+            return set()
+        pool = set(graph or ())
+        chain = getattr(getattr(self, "resolver", None), "chain", None) or ()
+        pool |= set(chain)
+        found = set()
+        try:
+            reqs = self.own_requirements(spec)
+        except Exception:
+            return set()
+        for items in reqs.values():
+            for item in items:
+                atom, op, want = split_atom(item)
+                if not atom or atom.startswith("%") or atom.startswith("("):
+                    continue
+                providers = self.resolver.spec_providers(atom, op, want)
+                found |= providers & pool
+        found.discard(name)
+        found.discard(name + BOOT)
+        return found
+
     def split_replacements(self, graph, reasons, notes):
         """Buildroot-replacement packages go before every other build.
 
         A chain spec with an Obsoletes of a package no spec builds (see replaced())
         is built first, with its in-chain BuildRequires pulled ahead through their
         plain build or, when that is not possible, their bootstrap build (see
-        early_node()). Every other build in the chain then waits for it. A stale
-        replacement (see stale_replacement()) goes ahead of the other
-        replacements too, in its own leading layers. A package
+        early_node()). In-chain providers of its BuildRequires are required even
+        when a published build still satisfies them. When those providers cannot
+        all build first, the package waits for them and still precedes the rest
+        of the chain. A stale replacement (see stale_replacement()) goes ahead
+        of the other replacements too, in its own leading layers. A package
         is listed twice only when its early build is a bootstrap build.
         """
         heads, first, stale_heads, stale_first = [], set(), [], set()
+        late_heads = []
         names = sorted(key for key in graph if not key.endswith(BOOT) and key not in self.done
                        and not reasons.get(key)
                        and (self.replaced(key) or self.buildroot_update(key)))
         stale = {name for name in names if self.stale_replacement(name) or self.buildroot_update(name)}
+        for name in names:
+            graph.setdefault(name, set()).update(self.chain_br_providers(name, graph))
         for name in sorted(names, key=lambda item: (item not in stale, item)):
             saved = {key: set(value) for key, value in graph.items()}
             saved_boot = dict(self.bootstrap)
@@ -2662,13 +2690,15 @@ class Planner:
                 graph.clear()
                 graph.update(saved)
                 self.bootstrap = saved_boot
-                notes[name] = self.lead_reason(name) + " but its BuildRequires cannot all build first"
+                late_heads.append(name)
+                notes[name] = self.lead_reason(name) + ", built before the rest of the chain after its BuildRequires"
                 continue
             if any(reasons.get(item) or reasons.get(show(item)) for item in early.values()):
                 graph.clear()
                 graph.update(saved)
                 self.bootstrap = saved_boot
-                notes[name] = self.lead_reason(name) + " but its BuildRequires cannot all build first"
+                late_heads.append(name)
+                notes[name] = self.lead_reason(name) + ", built before the rest of the chain after its BuildRequires"
                 continue
             heads.append(node)
             first |= set(early.values())
@@ -2680,11 +2710,21 @@ class Planner:
                 if chosen.endswith(BOOT) and dep != name:
                     notes[dep] = "bootstrap build moved ahead for " + name
         self.stale_first = set(stale_first)
+        waiting = set()
+        stack = list(late_heads)
+        while stack:
+            node = stack.pop()
+            if node in waiting:
+                continue
+            waiting.add(node)
+            stack.extend(dep for dep in graph.get(node, ()) if dep not in waiting)
         for key in graph:
             if key not in first:
                 graph[key].update(heads)
             if key not in stale_first:
                 graph[key].update(stale_heads)
+            if key not in first and key not in stale_first and key not in waiting:
+                graph[key].update(late_heads)
 
     def handler_needs_bootstrap(self, name):
         spec = self.specs[name]
