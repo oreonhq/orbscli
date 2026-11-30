@@ -2679,8 +2679,23 @@ class Planner:
                        and not reasons.get(key)
                        and (self.replaced(key) or self.buildroot_update(key)))
         stale = {name for name in names if self.stale_replacement(name) or self.buildroot_update(name)}
-        for name in names:
-            graph.setdefault(name, set()).update(self.chain_br_providers(name, graph))
+        def reaches(src, dst):
+            seen = set()
+            pending = [src]
+            while pending:
+                node = pending.pop()
+                if node == dst:
+                    return True
+                if node in seen:
+                    continue
+                seen.add(node)
+                pending.extend(graph.get(node, ()))
+            return False
+
+        for name in sorted(names):
+            for dep in self.chain_br_providers(name, graph):
+                if dep != name and not reaches(dep, name):
+                    graph.setdefault(name, set()).add(dep)
         for name in sorted(names, key=lambda item: (item not in stale, item)):
             saved = {key: set(value) for key, value in graph.items()}
             saved_boot = dict(self.bootstrap)
