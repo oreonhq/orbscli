@@ -450,28 +450,33 @@ def _spec_git_checkout():
 def _pr_worktree(checkout, number, sha):
     dest = checkout.parent / "pr" / ("pr-%d" % number)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    ref = "refs/remotes/origin/pr/%d" % number
-    fetch = subprocess.run(
-        ["git", "fetch", "origin", "pull/%d/head:%s" % (number, ref)],
-        cwd=checkout, capture_output=True, text=True)
-    if fetch.returncode != 0:
-        fetch = subprocess.run(
-            ["git", "fetch", "https://github.com/%s" % SPEC_GITHUB_REPO,
-             "pull/%d/head:%s" % (number, ref)],
-            cwd=checkout, capture_output=True, text=True)
+    source = "https://github.com/%s" % SPEC_GITHUB_REPO
+    cmd = ["git", "fetch", "--no-tags"]
+    if sha:
+        cmd.append("--no-write-fetch-head")
+    cmd.extend([source, "refs/pull/%d/head" % number])
+    fetch = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True)
     if fetch.returncode != 0:
         raise click.ClickException(
             "Could not fetch pull request %d: %s" % (number, (fetch.stderr or fetch.stdout or "git fetch failed").strip()))
-    target = sha or ref
-    if dest.is_dir() and (dest / ".git").exists():
-        current = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dest, capture_output=True, text=True)
-        if sha and current.returncode == 0 and current.stdout.strip() == sha:
-            return dest
-        moved = subprocess.run(["git", "checkout", "--detach", target], cwd=dest, capture_output=True, text=True)
-        if moved.returncode != 0:
-            raise click.ClickException(
-                "Could not update the pull request %d checkout: %s" % (number, (moved.stderr or moved.stdout or "").strip()))
-        return dest
+    target = sha or ""
+    if not target:
+        parsed = subprocess.run(
+            ["git", "rev-parse", "--verify", "FETCH_HEAD"],
+            cwd=checkout, capture_output=True, text=True)
+        target = parsed.stdout.strip()
+    if not target:
+        raise click.ClickException("Could not fetch pull request %d: missing commit" % number)
+    stale = "refs/remotes/origin/pr/%d" % number
+    if subprocess.run(["git", "show-ref", "--verify", "--quiet", stale], cwd=checkout).returncode == 0:
+        subprocess.run(["git", "update-ref", "-d", stale], cwd=checkout, capture_output=True, text=True)
+    subprocess.run(["git", "worktree", "unlock", str(dest)], cwd=checkout, capture_output=True, text=True)
+    subprocess.run(["git", "worktree", "remove", "--force", str(dest)], cwd=checkout, capture_output=True, text=True)
+    subprocess.run(["git", "worktree", "prune"], cwd=checkout, capture_output=True, text=True)
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        shutil.rmtree(dest)
     added = subprocess.run(
         ["git", "worktree", "add", "--detach", str(dest), target],
         cwd=checkout, capture_output=True, text=True)
