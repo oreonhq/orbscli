@@ -1286,7 +1286,10 @@ class Resolver:
         repo = self.repos[arch]
         owners = self.spec_providers(name, op, want)
         mine = owners & self.chain
-        if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
+        if self.served(repo, name, op, want):
+            if self.base_only(repo, name, op, want) and owners:
+                picked = mine or owners
+                return Resolution(False, picked | self.spec_runtime(picked, arch, name), set())
             gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
             if gaps:
                 return Resolution(False, gaps, set(), gap_reqs)
@@ -2019,6 +2022,7 @@ class Planner:
         notes = {}
         self.split_cycles(graph, reasons, notes)
         self.split_replacements(graph, reasons, notes)
+        self.order_in_chain_requires(graph)
         for name, text in self.fresh_notes.items():
             if name in keep:
                 notes[name] = text
@@ -2645,8 +2649,14 @@ class Planner:
         chain = getattr(getattr(self, "resolver", None), "chain", None) or ()
         pool |= set(chain)
         found = set()
+        extra = {}
+        cache = getattr(self, "dynamic_cache", None) or {}
+        for arch in getattr(spec, "arches", ()):
+            key = (spec.name, arch)
+            if key in cache:
+                extra[arch] = cache[key]
         try:
-            reqs = self.own_requirements(spec)
+            reqs = self.own_requirements(spec, dynamic=extra or None)
         except Exception:
             return set()
         for items in reqs.values():
@@ -2659,6 +2669,37 @@ class Planner:
         found.discard(name)
         found.discard(name + BOOT)
         return found
+
+
+    def order_in_chain_requires(self, graph):
+        """Require in-chain BuildRequires even when a published build still satisfies them.
+
+        Edges that would close a cycle are left out.
+        """
+        def reaches(src, dst):
+            seen = set()
+            pending = [src]
+            while pending:
+                node = pending.pop()
+                if node == dst:
+                    return True
+                if node in seen:
+                    continue
+                seen.add(node)
+                pending.extend(graph.get(node, ()))
+            return False
+
+        for name in sorted(key for key in list(graph) if not key.endswith(BOOT)):
+            for dep in self.chain_br_providers(name, graph):
+                candidates = []
+                if dep in graph:
+                    candidates.append(dep)
+                if dep + BOOT in graph:
+                    candidates.append(dep + BOOT)
+                for node in candidates:
+                    if node != name and not reaches(node, name):
+                        graph.setdefault(name, set()).add(node)
+                        break
 
     def split_replacements(self, graph, reasons, notes):
         """Buildroot-replacement packages go before every other build.

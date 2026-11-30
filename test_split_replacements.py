@@ -27,6 +27,7 @@ class SplitReplacements(unittest.TestCase):
             lead_reason = P.Planner.lead_reason
             chain_br_providers = P.Planner.chain_br_providers
             split_replacements = P.Planner.split_replacements
+            order_in_chain_requires = P.Planner.order_in_chain_requires
             early_node = P.Planner.early_node
             early_deps = P.Planner.early_deps
             plain_early = P.Planner.plain_early
@@ -37,7 +38,7 @@ class SplitReplacements(unittest.TestCase):
                 return {"x86_64": list(brs.get(spec.name, ()))}
 
         fake = Fake()
-        for name in set(updates) | {item for owners in provides.values() for item in owners}:
+        for name in set(updates) | set(brs) | {item for owners in provides.values() for item in owners}:
             spec = type("Spec", (), {
                 "name": name,
                 "obsoletes": (),
@@ -96,6 +97,34 @@ class SplitReplacements(unittest.TestCase):
         index = {name: i for i, layer in enumerate(self._layers(graph)) for name in layer}
         self.assertLess(index["java-25-openjdk"], index["tzdata"])
         self.assertLess(index["tzdata"], index["glibc"])
+
+    def test_in_chain_package_waits_for_in_chain_buildrequires(self):
+        planner = self._planner(
+            {},
+            {"urw-base35-fonts": {"urw-base35-fonts"}},
+            {"ghostscript": ["urw-base35-fonts"]},
+        )
+        graph = {
+            "ghostscript": set(),
+            "urw-base35-fonts": set(),
+            "glibc": set(),
+        }
+        planner.order_in_chain_requires(graph)
+        self.assertIn("urw-base35-fonts", graph["ghostscript"])
+        self.assertNotIn("ghostscript", graph["urw-base35-fonts"])
+        index = {name: i for i, layer in enumerate(self._layers(graph)) for name in layer}
+        self.assertLess(index["urw-base35-fonts"], index["ghostscript"])
+
+    def test_in_chain_edge_skips_a_cycle(self):
+        planner = self._planner(
+            {},
+            {"pkg-a": {"pkg-a"}, "pkg-b": {"pkg-b"}},
+            {"pkg-a": ["pkg-b"], "pkg-b": ["pkg-a"]},
+        )
+        graph = {"pkg-a": {"pkg-b"}, "pkg-b": set()}
+        planner.order_in_chain_requires(graph)
+        self.assertIn("pkg-b", graph["pkg-a"])
+        self.assertNotIn("pkg-a", graph["pkg-b"])
 
     def _layers(self, graph):
         remaining = set(graph)
