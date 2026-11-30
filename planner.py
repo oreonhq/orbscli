@@ -2385,7 +2385,7 @@ class Planner:
                 for entry in repo_entries(repo, atom, op, want):
                     binary = entry[2] if len(entry) > 2 else None
                     source = repo.binaries.get(binary) if binary else None
-                    if source == name or binary == name or key == name:
+                    if source == name or binary == name or atom == name or _ISA.sub("", atom) == name:
                         return True
         return False
 
