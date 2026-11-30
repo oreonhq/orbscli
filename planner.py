@@ -1288,15 +1288,7 @@ class Resolver:
         mine = owners & self.chain
         if mine:
             return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
-        if self.served(repo, name, op, want):
-            pending = set()
-            if hasattr(self.specs, "done"):
-                pending = {owner for owner in owners
-                           if owner in self.specs and not self.specs.done(owner, self.repos)}
-            if pending:
-                return Resolution(False, pending, set())
-            if self.base_only(repo, name, op, want) and owners:
-                return Resolution(False, owners | self.spec_runtime(owners, arch, name), set())
+        if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
             gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
             if gaps:
                 return Resolution(False, gaps, set(), gap_reqs)
