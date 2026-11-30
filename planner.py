@@ -1080,6 +1080,7 @@ class Resolver:
         self.gopaths = defaultdict(set)
         self.globs = defaultdict(list)
         self.chain = set()
+        self.force = set()
         self._runtime_memo = {}
         for spec in specs.values():
             if spec.error:
@@ -1286,13 +1287,16 @@ class Resolver:
         repo = self.repos[arch]
         owners = self.spec_providers(name, op, want)
         mine = owners & self.chain
-        if mine:
-            return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
+        rebuilding = mine & getattr(self, "force", set())
+        if rebuilding:
+            return Resolution(False, rebuilding | self.spec_runtime(rebuilding, arch, name), set())
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
             gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
             if gaps:
                 return Resolution(False, gaps, set(), gap_reqs)
             return Resolution()
+        if mine:
+            return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
         if owners:
             return Resolution(False, owners, set())
         return Resolution(False, set(), {text.strip()})
@@ -1731,6 +1735,7 @@ class Planner:
         self.commit_cache = {}
         self.fresh_notes = {}
         self.force = set()
+        self.resolver.force = self.force
         self.stale_first = set()
 
     def _spec_would_satisfy(self, name, owner):
