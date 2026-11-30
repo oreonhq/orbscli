@@ -1819,7 +1819,7 @@ def _check_or_apply_patches(
 
 
 def _prep_simple_cmds(text: str) -> list[str]:
-    """cd tracking plus plain sed/mv/cp/rm/ln lines from %prep, continuations joined."""
+    """cd and mkdir tracking plus plain file commands from %prep, continuations joined."""
     section = []
     inside = False
     for line in text.splitlines():
@@ -1844,7 +1844,7 @@ def _prep_simple_cmds(text: str) -> list[str]:
         joined.append(buffer)
     out = []
     for line in joined:
-        if not re.match(r"(?:cd\s+|(?:\S*/)?(?:sed|mv|cp|rm|ln)\s)", line):
+        if not re.match(r"(?:cd\s+|(?:\S*/)?(?:sed|mv|cp|rm|ln|mkdir|cat|chmod|install|openssl)\s)", line):
             continue
         if any(bad in line for bad in ("$(", "`", "${", "%{", "|", "&&", ";")):
             continue
@@ -1852,19 +1852,107 @@ def _prep_simple_cmds(text: str) -> list[str]:
     return out
 
 
+def _prep_tokens(line: str) -> list[str] | None:
+    try:
+        return shlex.split(line, posix=True)
+    except ValueError:
+        return None
+
+
+def _prep_resolve(cwd: Path, token: str) -> Path:
+    path = Path(token)
+    return path if path.is_absolute() else cwd / path
+
+
+def _prep_under_tree(path: Path, tree: Path) -> bool:
+    try:
+        path.resolve().relative_to(tree.resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def _prep_path_token(token: str) -> bool:
+    if not token or token.startswith("-") or token in {">", ">>", "<"}:
+        return False
+    if "/" in token or token.startswith(".") or re.search(r"\.[A-Za-z0-9]{1,8}$", token):
+        return True
+    return False
+
+
+def _prep_rm_targets_tree(line: str, cwd: Path, tree: Path) -> bool:
+    tokens = _prep_tokens(line)
+    if not tokens or Path(tokens[0]).name != "rm":
+        return False
+    tree_res = tree.resolve()
+    for token in tokens[1:]:
+        if token.startswith("-"):
+            continue
+        candidate = _prep_resolve(cwd, token)
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            resolved = candidate
+        if resolved == tree_res or resolved == tree_res.parent:
+            return True
+        if Path(token).name == tree_res.name and not candidate.exists():
+            return True
+    return False
+
+
+def _prep_enoent(stderr: str) -> bool:
+    text = (stderr or "").lower()
+    return "no such file or directory" in text or "cannot stat" in text
+
+
+def _prep_missing_unreplayed(line: str, cwd: Path, tree: Path) -> bool:
+    tokens = _prep_tokens(line)
+    if not tokens:
+        return False
+    tree_res = tree.resolve()
+    missing = False
+    for token in tokens[1:]:
+        if not _prep_path_token(token):
+            continue
+        candidate = _prep_resolve(cwd, token)
+        if candidate.exists():
+            continue
+        missing = True
+        rel = Path(token)
+        if not rel.is_absolute() and (tree / rel).exists() and (tree / rel).resolve() != candidate.resolve():
+            return False
+        if not rel.is_absolute() and _prep_under_tree(candidate, tree_res) and (tree / rel.name).exists():
+            return False
+    return missing
+
+
 def _replay_prep_cmds(cmds: list[str], spec_dir: Path, tree: Path) -> tuple[list[str], list[str]]:
     """Run prep lines against the unpacked tree. Returns (errors, skipped)."""
     errors, skipped = [], []
     cwd = tree
+    tree_res = tree.resolve()
     for line in cmds:
         found = re.match(r"cd\s+(.+)$", line)
         if found:
             target = found[1].strip().strip("'\"")
-            if target.startswith("/"):
+            if not target or target.startswith("/"):
+                skipped.append(line)
                 continue
             candidate = cwd / target
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                resolved = candidate
+            if resolved == tree_res or (not candidate.is_dir() and Path(target).name == tree_res.name):
+                cwd = tree
+                continue
             if candidate.is_dir():
                 cwd = candidate
+                continue
+            skipped.append(line)
+            continue
+        if _prep_rm_targets_tree(line, cwd, tree):
+            skipped.append(line)
             continue
         paths = re.findall(r"(?<![\w.-])/(?:[\w.@+-]+/)*[\w.@+-]+", line)
         if any(not Path(p).exists() for p in paths if not p.startswith(str(tree))):
@@ -1872,6 +1960,9 @@ def _replay_prep_cmds(cmds: list[str], spec_dir: Path, tree: Path) -> tuple[list
             continue
         result = subprocess.run(["sh", "-c", line], cwd=cwd, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
+            if _prep_enoent(result.stderr) and _prep_missing_unreplayed(line, cwd, tree):
+                skipped.append(line)
+                continue
             message = (result.stderr.strip().splitlines() or ["failed"])[-1]
             errors.append(line[:80] + ": " + message[:120])
     return errors, skipped
@@ -2037,10 +2128,10 @@ def _kernel_refresh_configs(spec_dir: Path, tree: Path, pkg: str) -> str | None:
     configs = sorted(
         p
         for p in spec_dir.glob("%s-*.config" % pkg)
-        if p.name.endswith("-rhel.config")
+        if p.is_file()
     )
     if not configs:
-        return "no %s-*-rhel.config files to refresh" % pkg
+        return "no %s-*.config files to refresh" % pkg
     added_total = 0
     for cfg in configs:
         arch = _kernel_cfg_arch(cfg)

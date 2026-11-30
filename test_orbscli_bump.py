@@ -14,7 +14,10 @@ import httpx
 from cli.orbscli import (
     _fetch_source_archive,
     _generated_buildrequires,
+    _kernel_refresh_configs,
+    _prep_simple_cmds,
     _refresh_source_hash_guards,
+    _replay_prep_cmds,
     _spec_source_macros,
     bump_spec_to_version,
 )
@@ -215,6 +218,70 @@ Previously 1.2.3.
         self.assertTrue(any("crate(alpha-build/default) >= 2.0.0" in item for item in first))
         self.assertTrue(any("crate(beta/default) >= 1.0.0" in item for item in second))
         self.assertNotIn("crate(alpha/default) >= 1", second)
+
+
+class PrepReplayTests(unittest.TestCase):
+    def test_replay_creates_dirs_tracks_cwd_and_skips_unreplayed_inputs(self):
+        text = (
+            "%prep\n"
+            "%autosetup -n linux-1.0\n"
+            "cd /abs/build/root\n"
+            "rm -rf linux-1.0\n"
+            "cd linux-1.0\n"
+            "mkdir -p ../kbuild/certs\n"
+            "cd sub\n"
+            "sed -i -e 's/old/new/' note.txt\n"
+            "cd ..\n"
+            "cp -p certs/generated.pem ../kbuild/certs/\n"
+            "cp -p source.cfg ../kbuild/.config\n"
+            "%build\n"
+        )
+        cmds = _prep_simple_cmds(text)
+        self.assertIn("mkdir -p ../kbuild/certs", cmds)
+        self.assertIn("rm -rf linux-1.0", cmds)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            tree = root / "linux-1.0"
+            (tree / "sub").mkdir(parents=True)
+            (tree / "certs").mkdir()
+            (tree / "sub" / "note.txt").write_text("old\n", encoding="utf-8")
+            cfg = root / "source.cfg"
+            cfg.write_text("CONFIG_FOO=y\n", encoding="utf-8")
+            errors, skipped = _replay_prep_cmds(
+                [
+                    "cd /abs/build/root",
+                    "rm -rf linux-1.0",
+                    "cd linux-1.0",
+                    "mkdir -p ../kbuild/certs",
+                    "cd sub",
+                    "sed -i -e 's/old/new/' note.txt",
+                    "cd ..",
+                    "cp -p certs/generated.pem ../kbuild/certs/",
+                    "cp -p %s ../kbuild/.config" % cfg,
+                ],
+                root,
+                tree,
+            )
+            self.assertEqual(errors, [])
+            self.assertTrue((tree / "sub" / "note.txt").read_text(encoding="utf-8").startswith("new"))
+            self.assertTrue((tree.parent / "kbuild" / ".config").is_file())
+            self.assertTrue((tree / "certs").is_dir())
+            self.assertFalse((tree.parent / "kbuild" / "certs" / "generated.pem").exists())
+            self.assertTrue(any("generated.pem" in item for item in skipped))
+            self.assertTrue(any("rm -rf linux-1.0" in item for item in skipped))
+
+    def test_kernel_config_refresh_finds_non_rhel_names(self):
+        with tempfile.TemporaryDirectory() as raw:
+            spec_dir = Path(raw)
+            tree = spec_dir / "linux"
+            (tree / "drivers").mkdir(parents=True)
+            (tree / "MAINTAINERS").write_text("x\n", encoding="utf-8")
+            (spec_dir / "kernel-x86_64-oreon.config").write_text("# x86_64\nCONFIG_64BIT=y\n", encoding="utf-8")
+            with patch("cli.orbscli._kernel_cfg_listnew_defaults", return_value=([], None)):
+                err = _kernel_refresh_configs(spec_dir, tree, "kernel")
+        self.assertIsNone(err)
+
+
 
 
 if __name__ == "__main__":
