@@ -643,6 +643,33 @@ def chain_mismatch(specs, repos, arches, names, chain_names, requested=(), stale
     return missing, stale
 
 
+def current_branch(checkout):
+    if checkout is None:
+        return ""
+    run = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                         cwd=checkout, capture_output=True, text=True)
+    branch = (run.stdout or "").strip()
+    if not branch or branch == "HEAD":
+        return ""
+    return branch
+
+
+def infer_side_tag(cli, explicit):
+    if explicit:
+        return explicit
+    branch = current_branch(_spec_git_checkout())
+    if not branch:
+        return ""
+    try:
+        name, tid = cli._side_tag_info(cli.get_api_url(), branch)
+    except Exception:
+        return ""
+    if tid is None or not name:
+        return ""
+    return name
+
+
+
 def register(cli_group, cli):
     @cli_group.group("plan", short_help="Plan a build chain")
     def grp_plan():
@@ -661,6 +688,9 @@ def register(cli_group, cli):
                 kw["spec_root"] = prepare_pr_spec_root(kw["pr_number"], pr_sha, release)
         elif not kw.get("release"):
             raise click.UsageError("Missing option '--release'.")
+        kw["side_tag"] = infer_side_tag(cli, kw.get("side_tag") or "")
+        if kw["side_tag"]:
+            click.echo("Using side tag %s" % kw["side_tag"], err=True)
         ctx = Context(cli, kw["release"], kw["spec_root"], kw["repo_base"], _arches(kw["arch"]),
                       kw["side_tag"], kw["jobs"], kw["refresh"], repo_branch=kw.get("repo_branch") or "")
         if kw.get("drop_side_tag_built") and not kw.get("side_tag"):
@@ -681,14 +711,16 @@ def register(cli_group, cli):
         needs = {}
         if wanted:
             layers, needs = P.split_by_group(plan, ctx.group_of, wanted, kw["with_prereqs"])
-        dropped = set()
-        if kw.get("drop_side_tag_built"):
-            dropped = _side_tag_built_names(cli, ctx, kw["side_tag"], plan.names(), kw["jobs"])
-            if dropped:
-                layers = [[n for n in layer if P.show(n) not in dropped] for layer in layers]
+        already_built = set()
+        if kw.get("side_tag"):
+            already_built = _side_tag_built_names(cli, ctx, kw["side_tag"], ctx.names, kw["jobs"])
+            if already_built:
+                layers = [[n for n in layer if P.show(n) not in already_built] for layer in layers]
                 layers = [layer for layer in layers if layer]
-                ctx.say("Dropping %d already built via side tag %s: %s" % (
-                    len(dropped), kw["side_tag"], ", ".join(sorted(dropped))))
+                ctx.say("Already built in side tag %s, %d packages" % (kw["side_tag"], len(already_built)))
+                if kw.get("verbose"):
+                    ctx.say(", ".join(sorted(already_built)))
+        dropped = already_built
         text = P.chain_text(layers)
         if kw["split_dir"]:
             folder = kw["split_dir"]
@@ -761,19 +793,19 @@ def register(cli_group, cli):
                 % len(requested), err=True)
         if not text:
             if exact and published:
-                click.echo("%d layers, %d builds, %d held back, %d already published." % (
-                    len(layers), sum(len(layer) for layer in layers), len(plan.blocked), len(published)), err=True)
+                click.echo("%d layers, %d builds, %d already built in the side tag, %d held back." % (
+                    len(layers), sum(len(layer) for layer in layers), len(already_built), len(plan.blocked)), err=True)
                 return
             raise click.ClickException("Nothing to build.")
         if kw["output"]:
             kw["output"].write_text(text + "\n", encoding="utf-8")
         click.echo(text)
         if exact:
-            click.echo("%d layers, %d builds, %d held back, %d already published." % (
-                len(layers), sum(len(layer) for layer in layers), len(plan.blocked), len(published)), err=True)
+            click.echo("%d layers, %d builds, %d already built in the side tag, %d held back." % (
+                len(layers), sum(len(layer) for layer in layers), len(already_built), len(plan.blocked)), err=True)
         else:
-            click.echo("%d layers, %d builds, %d held back." % (len(layers), sum(len(layer) for layer in layers),
-                                                               len(plan.blocked)), err=True)
+            click.echo("%d layers, %d builds, %d already built in the side tag, %d held back." % (
+                len(layers), sum(len(layer) for layer in layers), len(already_built), len(plan.blocked)), err=True)
         if plan.blocked and kw["strict"]:
             sys.exit(2)
 

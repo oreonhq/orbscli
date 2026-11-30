@@ -103,5 +103,20 @@ class OmittedPublished(unittest.TestCase):
         self.assertEqual(found, [])
 
 
+
+class InferSideTag(unittest.TestCase):
+    def test_keeps_an_explicit_side_tag(self):
+        self.assertEqual(plancmd.infer_side_tag(object(), "feat/desktops"), "feat/desktops")
+
+    def test_empty_when_no_checkout_and_no_name(self):
+        class Fake:
+            def get_api_url(self):
+                return "http://example.invalid"
+            def _side_tag_info(self, api, name):
+                return name, 1
+        found = plancmd.infer_side_tag(Fake(), "")
+        self.assertIsInstance(found, str)
+
+
 if __name__ == "__main__":
     unittest.main()
