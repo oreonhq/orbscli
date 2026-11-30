@@ -414,8 +414,14 @@ def register(cli_group, cli):
             for group, names in sorted(needs.items()):
                 click.echo("Needs group %s first for: %s" % (group, ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")),
                            err=True)
+        in_chain = [P.show(n) for layer in layers for n in layer]
+        unknown = sorted({name for name in in_chain if name not in ctx.specs})
+        if unknown:
+            raise click.ClickException(
+                "Self-check failed: chain entries that are not in-tree specs: %s" % ", ".join(unknown))
+        click.echo("Self-check passed: every chain entry is an in-tree spec (%d packages)"
+                   % len(set(in_chain)), err=True)
         if expand_bumped:
-            in_chain = [P.show(n) for layer in layers for n in layer]
             if kw.get("drop_side_tag_built"):
                 in_chain += sorted(dropped)
             missing, stale = chain_mismatch(ctx.specs, ctx.repos, ctx.arches, ctx.names,

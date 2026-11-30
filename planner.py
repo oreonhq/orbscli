@@ -1008,6 +1008,13 @@ def _norm(value):
     return re.sub(r"[^a-z0-9]+", "", value.lower())
 
 
+def _stem_match(base, inner):
+    trimmed = re.sub(r"^(qt\d)-qt", r"\1", re.sub(r"-(devel|libs|static)$", "", base or ""))
+    target = _norm(inner)
+    stems = {_norm(trimmed), _norm(trimmed.removeprefix("lib"))}
+    return any(len(stem) >= 3 and (stem in target or target in stem) for stem in stems)
+
+
 class Resolver:
     def __init__(self, specs, repos, arches):
         self.specs = specs
@@ -1159,7 +1166,7 @@ class Resolver:
                     repo = self.repos[arch]
                     for entry in repo.provides.get(name, ()):
                         source = repo.binaries.get(entry[2] if len(entry) > 2 else None)
-                        if source:
+                        if source and source in self.specs:
                             found.add(source)
         tex = re.fullmatch(r"tex\(([A-Za-z0-9_.+-]+?)\.(?:sty|cls|def|clo|cfg|tex|fd|bst|bbx|cbx|lbx)\)", name)
         if tex and not found:
@@ -1175,9 +1182,11 @@ class Resolver:
             for source, patterns in self.globs.items():
                 for pattern, base, have_op, have in patterns:
                     wild = pattern[len(kind):-1]
-                    if not wild or wild == "*" or not pattern.startswith(kind):
+                    if not wild or not pattern.startswith(kind):
                         continue
                     if not fnmatch.fnmatchcase(inner.lower(), wild.lower()) and not fnmatch.fnmatchcase(inner, wild):
+                        continue
+                    if wild == "*" and not _stem_match(base, inner):
                         continue
                     if provide_holds((have_op, have), op, want):
                         found.add(source)
@@ -1204,7 +1213,7 @@ class Resolver:
         if len(found) > 1 and not name.startswith("mingw"):
             native = {source for source in found if not source.startswith("mingw-")}
             found = native or found
-        return found
+        return {source for source in found if source in self.specs}
 
     def atom(self, text, arch):
         name, op, want = split_atom(text)
@@ -1846,6 +1855,10 @@ class Planner:
                         unresolved.setdefault(name, []).append(item)
                     graph[name] = set()
                     for owner in sorted(owners):
+                        if owner not in store:
+                            unresolved.setdefault(name, []).append(owner)
+                            reasons[name].append("provider " + owner + " is not an in-tree spec")
+                            continue
                         if owner in done:
                             if self._future_edge_ok(name, owner):
                                 graph[name].add(owner)
