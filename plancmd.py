@@ -448,7 +448,7 @@ def _spec_git_checkout():
 
 
 def _pr_worktree(checkout, number, sha):
-    dest = checkout.parent / "chains" / ("pr-%d" % number)
+    dest = checkout.parent / "pr" / ("pr-%d" % number)
     dest.parent.mkdir(parents=True, exist_ok=True)
     ref = "refs/remotes/origin/pr/%d" % number
     fetch = subprocess.run(
