@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
 try:
@@ -1479,6 +1480,16 @@ def published(spec, repos):
     return True
 
 
+def boot_options(candidates):
+    names = list(candidates)
+    if not names:
+        return
+    limit = 8 if len(names) <= 16 else 3
+    for count in range(1, min(len(names), limit) + 1):
+        for option in combinations(names, count):
+            yield list(option)
+
+
 def tarjan(graph):
     index, low, on_stack, stack, result = {}, {}, set(), [], []
     counter = [0]
@@ -2290,18 +2301,14 @@ class Planner:
             component = components[0]
             members = set(component)
             candidates = [name for name in component
-                          if not name.endswith(BOOT) and alt_args(self.specs[name]) and self.handler_needs_bootstrap(name)]
+                          if not name.endswith(BOOT) and name in self.specs
+                          and alt_args(self.specs[name]) and self.handler_needs_bootstrap(name)]
             candidates.sort()
             result = None
-            for name in candidates:
-                result = self.try_split(graph, members, [name])
+            for option in boot_options(candidates):
+                result = self.try_split(graph, members, option)
                 if result:
                     break
-            if not result:
-                for count in range(2, len(candidates) + 1):
-                    result = self.try_split(graph, members, candidates[:count])
-                    if result:
-                        break
             if not result:
                 todo = [name for name in candidates if name not in peeled]
                 if todo:
@@ -2578,6 +2585,14 @@ class Planner:
             self.alt_cache[name] = owners
         return self.alt_cache[name]
 
+    def _boot_dep_ok(self, dep, graph):
+        if dep in graph or dep in self.done:
+            return True
+        if dep in self.force:
+            return False
+        store = self.specs
+        return hasattr(store, "done") and dep in store and store.done(dep, self.repos)
+
     def force_bootstrap(self, graph, members, option):
         trial = {key: set(value) for key, value in graph.items()}
         boots = set()
@@ -2589,7 +2604,7 @@ class Planner:
             if owners is None:
                 return None
             owners = set(owners)
-            if any(dep not in graph and dep not in self.done for dep in owners):
+            if any(not self._boot_dep_ok(dep, graph) for dep in owners):
                 return None
             trial[name + BOOT] = {dep for dep in owners if dep in graph}
             boots.add(name + BOOT)
