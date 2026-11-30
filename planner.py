@@ -566,9 +566,10 @@ def _add_cmake(found, name, module):
         found[name].add(lower)
 
 
-def _expand_file_macros(line, arch):
+def _expand_file_macros(line, arch, source=None):
     lib = "/usr/lib64" if arch in ("x86_64", "aarch64", "ppc64le", "s390x", "riscv64") else "/usr/lib"
-    for macro, value in (
+    extras = (("%{name}", source), ("%{NAME}", source)) if source else ()
+    for macro, value in extras + (
         ("%{buildroot}", ""),
         ("%{_libdir}", lib),
         ("%{_bindir}", "/usr/bin"),
@@ -608,7 +609,7 @@ def files_provides(expanded, source, arch):
             line = raw.strip()
             if not line or line.startswith("#") or line.startswith("%exclude"):
                 continue
-            line = _expand_file_macros(line, arch)
+            line = _expand_file_macros(line, arch, source)
             while True:
                 stripped = _RE_DIRECTIVE.sub("", line, count=1)
                 if stripped == line:
@@ -650,6 +651,9 @@ def _file_provides(found, name, path, wide):
             pc_glob = re.search(r"/pkgconfig/([A-Za-z0-9_.+-]*)\*(?:\.pc)?$", path)
             if pc_glob:
                 found[name].add("glob:pkgconfig(%s*)@%s" % (pc_glob[1], name))
+            pc_wild = re.search(r"/pkgconfig/([^/]*[?*][^/]*)\.pc$", path)
+            if pc_wild:
+                found[name].add("glob:pkgconfig(%s)@%s" % (pc_wild[1], name))
             perl_mod = re.search(r"/perl5/(?:vendor_perl/)?([A-Za-z][A-Za-z0-9_]*(?:/[A-Za-z0-9_]+)*)\.pm$", path)
             if perl_mod and literal:
                 found[name].add("perl(%s)" % perl_mod[1].replace("/", "::"))
@@ -1102,6 +1106,9 @@ class Resolver:
             self.weak["perl:" + perl[1]].add(spec.name)
             self.owned[spec.name].append(("w", "perl:" + perl[1]))
             self._add("perl(%s)" % perl[1].replace("-", "::"), spec.name, None, None)
+        gem = re.fullmatch(r"rubygem-(.+)", bname)
+        if gem:
+            self._add("rubygem(%s)" % gem[1], spec.name, exact, evr)
         for stem in {re.sub(r"-devel$", "", bname)} if bname.endswith("-devel") else ():
             key = "dev:" + _norm(stem.removeprefix("lib"))
             self.weak[key].add(spec.name)

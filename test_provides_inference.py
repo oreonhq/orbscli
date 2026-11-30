@@ -38,6 +38,17 @@ class FilesProvides(unittest.TestCase):
     def test_qt6_glob_does_not_match_kf6(self):
         self.assertFalse(fnmatch.fnmatchcase("KF6CoreAddons".lower(), "Qt6*".lower()))
 
+    def test_name_macro_pc_is_expanded(self):
+        found = P.files_provides("%files devel\n%{_libdir}/pkgconfig/%{name}.pc\n", "zimg", "x86_64")
+        keys = set().union(*found.values()) if found else set()
+        self.assertIn("pkgconfig(zimg)", keys)
+
+    def test_question_mark_pc_glob_matches_amrnb(self):
+        found = P.files_provides("%files devel\n%{_libdir}/pkgconfig/opencore-amr??.pc\n", "opencore-amr", "x86_64")
+        keys = set().union(*found.values()) if found else set()
+        self.assertIn("glob:pkgconfig(opencore-amr??)@opencore-amr-devel", keys)
+        self.assertTrue(fnmatch.fnmatchcase("opencore-amrnb", "opencore-amr??"))
+
 
 if __name__ == "__main__":
     unittest.main()
