@@ -2840,6 +2840,10 @@ class Planner:
                 owners, _missing, _gap_reqs = self.resolver.repo_br_gaps(atom, op, want, arch)
                 if owners:
                     return True
+                providers = self.resolver.spec_providers(atom, op, want)
+                chain = getattr(self.resolver, "chain", None) or ()
+                if providers & set(chain):
+                    return True
         return False
 
     def alt_owners(self, name):
