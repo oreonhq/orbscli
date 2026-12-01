@@ -2045,8 +2045,8 @@ class Planner:
         self.done = done
         notes = {}
         self.split_cycles(graph, reasons, notes)
-        self.split_replacements(graph, reasons, notes)
         self.order_in_chain_requires(graph)
+        self.split_replacements(graph, reasons, notes)
         for name, text in self.fresh_notes.items():
             if name in keep:
                 notes[name] = text

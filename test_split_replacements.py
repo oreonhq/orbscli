@@ -126,6 +126,25 @@ class SplitReplacements(unittest.TestCase):
         self.assertIn("pkg-b", graph["pkg-a"])
         self.assertNotIn("pkg-a", graph["pkg-b"])
 
+    def test_lead_package_still_waits_for_in_chain_fonts(self):
+        planner = self._planner(
+            {"ghostscript": ["ghostscript"]},
+            {"urw-base35-fonts": {"urw-base35-fonts"}},
+            {"ghostscript": ["urw-base35-fonts"]},
+        )
+        graph = {
+            "ghostscript": set(),
+            "urw-base35-fonts": set(),
+            "glibc": set(),
+        }
+        planner.order_in_chain_requires(graph)
+        planner.split_replacements(graph, {}, {})
+        self.assertIn("urw-base35-fonts", graph["ghostscript"])
+        self.assertNotIn("ghostscript", graph["urw-base35-fonts"])
+        index = {name: i for i, layer in enumerate(self._layers(graph)) for name in layer}
+        self.assertLess(index["urw-base35-fonts"], index["ghostscript"])
+        self.assertLess(index["ghostscript"], index["glibc"])
+
     def _layers(self, graph):
         remaining = set(graph)
         layers = []
