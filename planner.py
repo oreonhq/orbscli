@@ -1286,10 +1286,7 @@ class Resolver:
         repo = self.repos[arch]
         owners = self.spec_providers(name, op, want)
         mine = owners & self.chain
-        if self.served(repo, name, op, want):
-            if self.base_only(repo, name, op, want) and owners:
-                picked = mine or owners
-                return Resolution(False, picked | self.spec_runtime(picked, arch, name), set())
+        if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
             gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
             if gaps:
                 return Resolution(False, gaps, set(), gap_reqs)
@@ -1865,6 +1862,32 @@ class Planner:
                     return False
         return True
 
+
+    def pending_python_providers(self, spec, requirements):
+        """Include in-tree providers of python BuildRequires that a published package does not serve."""
+        found = set()
+        for arch, items in requirements.items():
+            repo = self.repos[arch]
+            for item in items:
+                atom, op, want = split_atom(item)
+                if not atom or atom.startswith("%") or atom.startswith("("):
+                    continue
+                dist = re.fullmatch(r"python3(?:\.\d+)?dist\(([^)\[]+)\)", atom)
+                named = re.fullmatch(r"python3-(.+)", atom)
+                if dist:
+                    if not self.resolver.served(repo, atom, op, want):
+                        found |= self.resolver.spec_providers(atom, op, want)
+                    continue
+                if not named:
+                    continue
+                virtual = "python3dist(%s)" % re.sub(r"[-_.]+", "-", named[1]).lower()
+                if self.resolver.served(repo, virtual, None, None):
+                    continue
+                owners = self.resolver.spec_providers(atom, op, want) or self.resolver.spec_providers(virtual, None, None)
+                found |= owners
+        found.discard(spec.name)
+        return found
+
     def resolve_spec(self, spec, requirements):
         owners, unresolved = set(), set()
         for arch, items in requirements.items():
@@ -1955,6 +1978,7 @@ class Planner:
                         if warned:
                             self.warnings[name] = warned
                     owners, missing = self.resolve_spec(spec, self.own_requirements(spec, dynamic=extra))
+                    owners |= self.pending_python_providers(spec, self.own_requirements(spec, dynamic=extra))
                     for item in sorted(missing):
                         hints = self.resolver.suggest(item)
                         text = "nothing provides " + item
