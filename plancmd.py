@@ -783,6 +783,17 @@ def register(cli_group, cli):
         click.echo("Self-check passed: every chain entry is an in-tree spec (%d packages)"
                    % len(set(in_chain)), err=True)
         check_layers = [[tok for tok in part.split() if tok] for part in text.split(" : ")]
+        try:
+            check_layers, _boots = P.parse_manual_chain(text)
+        except ValueError as exc:
+            raise click.ClickException("Self-check failed: %s" % exc)
+        boot_errors = P.chain_bootstrap_self_check(planner, text)
+        if boot_errors:
+            shown = boot_errors[:40]
+            more = "" if len(boot_errors) <= 40 else " ... and %d more" % (len(boot_errors) - 40)
+            raise click.ClickException(
+                "Self-check failed: bootstrap marks the build service would reject: %s%s"
+                % ("; ".join(shown), more))
         br_fail = P.layer_builddep_failures(planner, check_layers, kw["jobs"])
         if br_fail:
             shown = []

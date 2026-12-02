@@ -8518,11 +8518,16 @@ def cmd_build(
             _wait_job_and_maybe_log(api_base, token, int(job["id"]), log_path)
 
 def _chain_bootstrap_names(chain: str) -> set[str]:
+    try:
+        from . import planner as P
+    except ImportError:
+        import planner as P
+    layers, boots = P.parse_manual_chain(chain.replace("\n", " "))
     found: set[str] = set()
-    for layer in chain.replace("\n", " ").split(":"):
-        for part in layer.split():
-            if part.endswith("#boot"):
-                found.add(part[: -len("#boot")])
+    for names in P.chain_bootstrap_names(layers):
+        found.update(names)
+    for names in boots.values():
+        found.update(names)
     return found
 
 

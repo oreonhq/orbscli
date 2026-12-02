@@ -155,23 +155,45 @@ class SplitAhead(unittest.TestCase):
 
 
 class ChainText(unittest.TestCase):
-    def test_marks_first_bootstrap_occurrence(self):
+    def test_delayed_full_build_is_plain_repeat(self):
         text = P.chain_text(
             [["perl-Module-Build#boot", "perl-Devel-Symdump#boot"], ["perl-PAR-Dist"], ["perl-Module-Build"]],
             {"perl-Module-Build": ["--with", "bootstrap"], "perl-Devel-Symdump": ["--with", "bootstrap"]},
         )
         self.assertEqual(
             text,
-            "perl-Module-Build#boot perl-Devel-Symdump#boot : perl-PAR-Dist : perl-Module-Build",
+            "perl-Module-Build perl-Devel-Symdump : perl-PAR-Dist : perl-Module-Build",
         )
 
-    def test_recovers_marker_when_suffix_was_stripped(self):
+    def test_recovers_delayed_repeat_when_suffix_was_stripped(self):
         text = P.chain_text(
             [["perl-Module-Build", "other"], ["perl-PAR-Dist"], ["perl-Module-Build"]],
             {"perl-Module-Build": ["--with", "bootstrap"]},
         )
-        self.assertEqual(text, "perl-Module-Build#boot other : perl-PAR-Dist : perl-Module-Build")
+        self.assertEqual(text, "perl-Module-Build other : perl-PAR-Dist : perl-Module-Build")
 
     def test_does_not_mark_plain_rebuilds(self):
         text = P.chain_text([["gtk4"], ["mpv"], ["gtk4"]], {})
         self.assertEqual(text, "gtk4 : mpv : gtk4")
+
+    def test_marks_when_full_build_is_next_layer(self):
+        text = P.chain_text(
+            [["pkg#boot"], ["pkg"]],
+            {"pkg": ["--with", "bootstrap"]},
+        )
+        self.assertEqual(text, "pkg#boot")
+        layers, boots = P.parse_manual_chain(text)
+        self.assertEqual(layers, [["pkg"], ["pkg"]])
+        self.assertEqual(boots, {0: {"pkg"}})
+
+    def test_marks_when_next_layer_is_exactly_the_full_builds(self):
+        text = P.chain_text(
+            [["a#boot", "b#boot"], ["a", "b"]],
+            {"a": ["--with", "bootstrap"], "b": ["--with", "bootstrap"]},
+        )
+        self.assertEqual(text, "a#boot b#boot")
+
+    def test_parse_rejects_boot_plus_later_full(self):
+        with self.assertRaises(ValueError) as caught:
+            P.parse_manual_chain("gtk3#boot : colord : gtk3")
+        self.assertEqual(str(caught.exception), "gtk3#boot already includes the full build")

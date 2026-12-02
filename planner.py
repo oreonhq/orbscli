@@ -1652,20 +1652,135 @@ def show(name):
     return name.removesuffix(BOOT)
 
 
+_CHAIN_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+_.-]*$")
+
+
+def parse_manual_chain(chain):
+    """Parse a chain the way the build service does in rpmbuild_order._parse_manual_chain.
+
+    name#boot is a bootstrap build plus an immediate full build in the next
+    inserted layer. Listing the same name again after that is invalid.
+    A repeated plain name still marks every earlier copy as bootstrap.
+    """
+    raw_groups = chain.split(":")
+    if any(not group.strip() for group in raw_groups):
+        raise ValueError("Chain contains an empty group")
+    layers = []
+    boots = {}
+    counts = {}
+    boot_used = set()
+    for raw_group in raw_groups:
+        group = []
+        seen = set()
+        group_boots = set()
+        follow = []
+        for token in raw_group.replace(",", " ").split():
+            boot = token.endswith(BOOT)
+            name = token[:-len(BOOT)] if boot else token
+            if not name or not _CHAIN_PACKAGE_RE.fullmatch(name):
+                raise ValueError("Invalid package name in chain: %s" % token)
+            if name in seen:
+                raise ValueError("Package appears more than once in the same group: %s" % name)
+            seen.add(name)
+            group.append(name)
+            counts[name] = counts.get(name, 0) + 1
+            if boot:
+                group_boots.add(name)
+                boot_used.add(name)
+                follow.append(name)
+                counts[name] += 1
+        if group_boots:
+            boots[len(layers)] = group_boots
+        layers.append(group)
+        if follow:
+            layers.append(follow)
+        for name, count in counts.items():
+            if name in boot_used and count > 2:
+                raise ValueError("%s#boot already includes the full build" % name)
+    return layers, boots
+
+
+def chain_bootstrap_self_check(planner, text):
+    """Errors for #boot marks or repeats that the build service would reject."""
+    errors = []
+    try:
+        layers, _boots = parse_manual_chain(text)
+    except ValueError as exc:
+        return [str(exc)]
+    marks = chain_bootstrap_names(layers)
+    checked = set()
+    for index, group in enumerate(layers):
+        for name in group:
+            if name not in marks[index] or name in checked:
+                continue
+            checked.add(name)
+            spec = planner.specs.get(name) if planner is not None else None
+            if spec is None:
+                errors.append("%s L%d: no in-tree spec" % (name, index))
+                continue
+            if planner is not None and not planner.bootstrap_changes(spec):
+                errors.append("%s L%d: bootstrap build does not change BuildRequires or output" % (name, index))
+    return errors
+
+
+def chain_bootstrap_names(layers):
+    """Names in each expanded layer that the build service treats as bootstrap."""
+    last = {}
+    for index, group in enumerate(layers):
+        for name in group:
+            last[show(name)] = index
+    flags = []
+    for index, group in enumerate(layers):
+        flags.append({show(name) for name in group if last.get(show(name)) != index})
+    return flags
+
+
 def chain_text(layers, bootstrap=None):
-    parts = []
-    seen = set()
-    for layer in layers:
-        names = []
+    """Write a chain the build service will accept.
+
+    #boot is only valid when a later full build exists and can be the
+    immediately following layer, because the service inserts that full
+    build itself. Delayed rebuilds use a repeated plain name.
+    """
+    bootstrap = bootstrap or {}
+    bases = [[show(name) for name in layer] for layer in layers]
+    first = {}
+    last = {}
+    marked = set()
+    for index, layer in enumerate(layers):
         for name in layer:
             base = show(name)
-            first = base not in seen
-            seen.add(base)
-            if name.endswith(BOOT) or (first and bootstrap and base in bootstrap):
-                names.append(base + BOOT)
+            if base not in first:
+                first[base] = index
+            last[base] = index
+            if name.endswith(BOOT) or (base in bootstrap and first[base] != last.get(base)):
+                marked.add(base)
+    for base, start in first.items():
+        if last.get(base, start) != start and base in bootstrap:
+            marked.add(base)
+    parts = []
+    index = 0
+    while index < len(bases):
+        layer = bases[index]
+        candidates = [name for name in layer if name in marked and first.get(name) == index and last.get(name, index) > index]
+        use_mark = False
+        skip_next = set()
+        if candidates and index + 1 < len(bases):
+            nxt = bases[index + 1]
+            follow = [name for name in nxt if name in candidates and last.get(name) == index + 1]
+            if follow and set(nxt) == set(follow):
+                use_mark = True
+                skip_next = set(follow)
+        names = []
+        for name in layer:
+            if use_mark and name in skip_next:
+                names.append(name + BOOT)
             else:
-                names.append(base)
+                names.append(name)
         parts.append(" ".join(names))
+        if use_mark:
+            index += 1
+        index += 1
     return " : ".join(part for part in parts if part)
 
 
@@ -1695,16 +1810,28 @@ def _layer_item_ok(planner, item, arch, built):
 def layer_builddep_failures(planner, layers, jobs=8):
     """Unsatisfied BuildRequires for each chain job, as the worker will expand them.
 
-    A #boot job is checked with --with bootstrap, which is what a marked bootstrap
-    job on the build service gets. A normal job is checked with no extra flags.
-    Providers may come from the published repos, the side tag, or earlier layers.
+    A bootstrap job is checked with --with bootstrap, which is what a marked
+    bootstrap job on the build service gets. A normal job is checked with no
+    extra flags. Providers may come from the published repos, the side tag, or
+    earlier layers. Written #boot tokens are expanded the way the build service
+    expands them, and earlier copies of a repeated name are bootstrap jobs.
     """
+    text = " : ".join(" ".join(layer) for layer in layers if layer)
+    try:
+        layers, _boots = parse_manual_chain(text)
+    except ValueError:
+        pass
+    boot_layers = chain_bootstrap_names(layers)
     failures = []
     boot_specs = []
-    for layer in layers:
+    seen_boot = set()
+    for index, layer in enumerate(layers):
+        marks = boot_layers[index] if index < len(boot_layers) else set()
         for name in layer:
-            if name.endswith(BOOT):
-                spec = planner.specs.get(show(name))
+            base = show(name)
+            if base in marks and base not in seen_boot:
+                seen_boot.add(base)
+                spec = planner.specs.get(base)
                 if spec:
                     boot_specs.append(spec)
     boot_reqs = {}
@@ -1726,7 +1853,7 @@ def layer_builddep_failures(planner, layers, jobs=8):
             if spec is None:
                 failures.append((index, base, "-", "no in-tree spec"))
                 continue
-            if name.endswith(BOOT):
+            if base in (boot_layers[index] if index < len(boot_layers) else ()):
                 reqs, err = boot_reqs.get(base, ({}, "bootstrap BuildRequires were not evaluated"))
                 if err:
                     failures.append((index, base, "-", err))
@@ -2554,7 +2681,7 @@ class Planner:
     def bootstrap_gap_owners(self, name):
         spec = self.specs[name]
         full = self.own_requirements(spec)
-        boot = self.own_requirements(spec, extra=alt_args(spec))
+        boot = self.own_requirements(spec, extra=worker_bootstrap_args())
         gap_fn = _handler(spec).gated_requires
         found = set()
         for arch in spec.arches:
@@ -2934,12 +3061,34 @@ class Planner:
             if key not in first and key not in stale_first and key not in waiting:
                 graph[key].update(h for h in late_heads if key not in late_from[h])
 
+    def bootstrap_changes(self, spec):
+        """True when --with bootstrap changes BuildRequires or output packages."""
+        cached = getattr(self, "_bootstrap_changes", None)
+        if cached is None:
+            cached = {}
+            self._bootstrap_changes = cached
+        if spec.name in cached:
+            return cached[spec.name]
+        extra = worker_bootstrap_args()
+        changed = False
+        try:
+            if self.own_requirements(spec) != self.own_requirements(spec, extra=extra):
+                changed = True
+            else:
+                full_bins = {row["name"] for row in self._boot_records(spec, ())}
+                boot_bins = {row["name"] for row in self._boot_records(spec, extra)}
+                changed = full_bins != boot_bins
+        except Exception:
+            changed = False
+        cached[spec.name] = changed
+        return changed
+
     def handler_needs_bootstrap(self, name):
         spec = self.specs[name]
-        if not alt_args(spec):
+        if not self.bootstrap_changes(spec):
             return False
         full = self.own_requirements(spec)
-        boot = self.own_requirements(spec, extra=alt_args(spec))
+        boot = self.own_requirements(spec, extra=worker_bootstrap_args())
         gap_fn = _handler(spec).gated_requires
         for arch in spec.arches:
             gap = gap_fn(full.get(arch, ()), boot.get(arch, ()))
@@ -2963,7 +3112,7 @@ class Planner:
         if name not in self.alt_cache:
             spec = self.specs[name]
             try:
-                owners, _missing = self.resolve_spec(spec, self.own_requirements(spec, extra=alt_args(spec)))
+                owners, _missing = self.resolve_spec(spec, self.own_requirements(spec, extra=worker_bootstrap_args()))
             except PlanError:
                 owners = None
             self.alt_cache[name] = owners
