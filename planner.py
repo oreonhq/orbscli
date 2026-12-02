@@ -1333,12 +1333,26 @@ class Resolver:
                 missing.add(wanted)
             return False
 
+        def provider_bins(wanted, rop, rwant):
+            found = []
+            seen = set()
+            for pe in repo_entries(repo, wanted, rop, rwant):
+                pbin = pe[2] if len(pe) > 2 and pe[2] else wanted
+                if pbin not in seen:
+                    seen.add(pbin)
+                    found.append(pbin)
+            return found
+
         def unserved_requires(binary):
             found = []
             for wanted, rop, rwant in repo.requires.get(binary, ()):
                 if not wanted or wanted.startswith(("rpmlib(", "/")):
                     continue
-                if self.served(repo, wanted, rop, rwant) or provided_at_all(wanted):
+                if any((len(entry) <= 2 or entry[2] == binary) and provide_holds(entry, rop, rwant)
+                       for entry in repo.provides.get(wanted, ())):
+                    continue
+                others = [pbin for pbin in provider_bins(wanted, rop, rwant) if pbin != binary]
+                if others:
                     continue
                 found.append((wanted, rop, rwant))
             return found
@@ -1789,7 +1803,7 @@ def worker_bootstrap_args():
     return ["--with", "bootstrap"]
 
 
-def _layer_item_ok(planner, item, arch, built):
+def _layer_item_ok(planner, item, arch, built, current=None):
     text = (item or "").strip()
     if not text or text.startswith("rpmlib("):
         return True
@@ -1797,13 +1811,22 @@ def _layer_item_ok(planner, item, arch, built):
         result = planner.resolver.requirement(text, arch)
         if not result.unresolved and not result.owners:
             return True
-        return bool({show(owner) for owner in result.owners} & built)
+        owners = {show(owner) for owner in result.owners if show(owner) != current}
+        if not owners and not result.unresolved:
+            return True
+        return bool(owners & built)
     atom, op, want = split_atom(text)
     if not atom:
         return True
     if planner.resolver.served(planner.repos[arch], atom, op, want):
+        gaps, missing, _gap_reqs = planner.resolver.repo_br_gaps(atom, op, want, arch)
+        if missing:
+            return False
+        owners = {show(owner) for owner in gaps if show(owner) != current}
+        if owners:
+            return bool(owners & built)
         return True
-    owners = {show(owner) for owner in planner.resolver.spec_providers(atom, op, want)}
+    owners = {show(owner) for owner in planner.resolver.spec_providers(atom, op, want) if show(owner) != current}
     return bool(owners & built)
 
 
@@ -1866,7 +1889,7 @@ def layer_builddep_failures(planner, layers, jobs=8):
                     continue
             for arch, items in reqs.items():
                 for item in items:
-                    if not _layer_item_ok(planner, item, arch, built):
+                    if not _layer_item_ok(planner, item, arch, built, current=base):
                         failures.append((index, base, arch, item))
         for name in layer:
             built.add(show(name))
