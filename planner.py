@@ -1642,7 +1642,7 @@ class Plan:
 
     @property
     def chain(self):
-        return chain_text(self.layers)
+        return chain_text(self.layers, self.bootstrap)
 
     def names(self):
         return {show(name) for layer in self.layers for name in layer}
@@ -1653,24 +1653,97 @@ def show(name):
 
 
 def chain_text(layers, bootstrap=None):
-    counts = {}
-    for layer in layers:
-        for name in layer:
-            key = show(name)
-            base = key[:-len(BOOT)] if key.endswith(BOOT) else key
-            counts[base] = counts.get(base, 0) + 1
     parts = []
+    seen = set()
     for layer in layers:
         names = []
         for name in layer:
-            key = show(name)
-            base = key[:-len(BOOT)] if key.endswith(BOOT) else key
-            if key.endswith(BOOT) or (bootstrap and base in bootstrap and counts.get(base, 0) == 1):
+            base = show(name)
+            first = base not in seen
+            seen.add(base)
+            if name.endswith(BOOT) or (first and bootstrap and base in bootstrap):
                 names.append(base + BOOT)
             else:
-                names.append(key)
+                names.append(base)
         parts.append(" ".join(names))
     return " : ".join(part for part in parts if part)
+
+
+
+def worker_bootstrap_args():
+    return ["--with", "bootstrap"]
+
+
+def _layer_item_ok(planner, item, arch, built):
+    text = (item or "").strip()
+    if not text or text.startswith("rpmlib("):
+        return True
+    if text.startswith("("):
+        result = planner.resolver.requirement(text, arch)
+        if not result.unresolved and not result.owners:
+            return True
+        return bool({show(owner) for owner in result.owners} & built)
+    atom, op, want = split_atom(text)
+    if not atom:
+        return True
+    if planner.resolver.served(planner.repos[arch], atom, op, want):
+        return True
+    owners = {show(owner) for owner in planner.resolver.spec_providers(atom, op, want)}
+    return bool(owners & built)
+
+
+def layer_builddep_failures(planner, layers, jobs=8):
+    """Unsatisfied BuildRequires for each chain job, as the worker will expand them.
+
+    A #boot job is checked with --with bootstrap, which is what a marked bootstrap
+    job on the build service gets. A normal job is checked with no extra flags.
+    Providers may come from the published repos, the side tag, or earlier layers.
+    """
+    failures = []
+    boot_specs = []
+    for layer in layers:
+        for name in layer:
+            if name.endswith(BOOT):
+                spec = planner.specs.get(show(name))
+                if spec:
+                    boot_specs.append(spec)
+    boot_reqs = {}
+    if boot_specs:
+        extra = worker_bootstrap_args()
+        def one(spec):
+            try:
+                return spec.name, planner.own_requirements(spec, extra=extra), None
+            except Exception as exc:
+                return spec.name, {}, str(exc) or exc.__class__.__name__
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for name, reqs, err in pool.map(one, boot_specs):
+                boot_reqs[name] = (reqs, err)
+    built = set()
+    for index, layer in enumerate(layers):
+        for name in layer:
+            base = show(name)
+            spec = planner.specs.get(base)
+            if spec is None:
+                failures.append((index, base, "-", "no in-tree spec"))
+                continue
+            if name.endswith(BOOT):
+                reqs, err = boot_reqs.get(base, ({}, "bootstrap BuildRequires were not evaluated"))
+                if err:
+                    failures.append((index, base, "-", err))
+                    continue
+            else:
+                try:
+                    reqs = planner.own_requirements(spec)
+                except Exception as exc:
+                    failures.append((index, base, "-", str(exc) or exc.__class__.__name__))
+                    continue
+            for arch, items in reqs.items():
+                for item in items:
+                    if not _layer_item_ok(planner, item, arch, built):
+                        failures.append((index, base, arch, item))
+        for name in layer:
+            built.add(show(name))
+    return failures
 
 
 SWITCH = "%oreon_bootstrap"

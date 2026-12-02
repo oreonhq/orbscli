@@ -8518,22 +8518,12 @@ def cmd_build(
             _wait_job_and_maybe_log(api_base, token, int(job["id"]), log_path)
 
 def _chain_bootstrap_names(chain: str) -> set[str]:
-    names: list[str] = []
-    explicit: set[str] = set()
+    found: set[str] = set()
     for layer in chain.replace("\n", " ").split(":"):
         for part in layer.split():
-            if not part:
-                continue
             if part.endswith("#boot"):
-                base = part[: -len("#boot")]
-                explicit.add(base)
-                names.append(base)
-            else:
-                names.append(part)
-    counts: dict[str, int] = {}
-    for name in names:
-        counts[name] = counts.get(name, 0) + 1
-    return explicit | {name for name, count in counts.items() if count > 1}
+                found.add(part[: -len("#boot")])
+    return found
 
 
 def _mark_chain_bootstrap_jobs(api_base: str, token: str, chain_id: int, names: set[str]) -> list[int]:

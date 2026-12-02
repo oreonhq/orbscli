@@ -152,3 +152,26 @@ class SplitAhead(unittest.TestCase):
         self.assertIn("ucx#boot", graph["openmpi"])
         self.assertIn("ucx", graph["needsrocm"])
         self.assertNotIn("ucx#boot", graph["needsrocm"])
+
+
+class ChainText(unittest.TestCase):
+    def test_marks_first_bootstrap_occurrence(self):
+        text = P.chain_text(
+            [["perl-Module-Build#boot", "perl-Devel-Symdump#boot"], ["perl-PAR-Dist"], ["perl-Module-Build"]],
+            {"perl-Module-Build": ["--with", "bootstrap"], "perl-Devel-Symdump": ["--with", "bootstrap"]},
+        )
+        self.assertEqual(
+            text,
+            "perl-Module-Build#boot perl-Devel-Symdump#boot : perl-PAR-Dist : perl-Module-Build",
+        )
+
+    def test_recovers_marker_when_suffix_was_stripped(self):
+        text = P.chain_text(
+            [["perl-Module-Build", "other"], ["perl-PAR-Dist"], ["perl-Module-Build"]],
+            {"perl-Module-Build": ["--with", "bootstrap"]},
+        )
+        self.assertEqual(text, "perl-Module-Build#boot other : perl-PAR-Dist : perl-Module-Build")
+
+    def test_does_not_mark_plain_rebuilds(self):
+        text = P.chain_text([["gtk4"], ["mpv"], ["gtk4"]], {})
+        self.assertEqual(text, "gtk4 : mpv : gtk4")

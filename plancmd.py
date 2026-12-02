@@ -711,7 +711,8 @@ def register(cli_group, cli):
             ctx.specs.prefetch(sorted(set(seeds)), kw["jobs"])
         ctx.say("Planning %d packages%s" % (
             len(seeds), " (exact selection)" if exact and not kw.get("also_bumped") else ""))
-        plan = ctx.planner(dynamic=not kw["no_dynamic"]).plan(seeds)
+        planner = ctx.planner(dynamic=not kw["no_dynamic"])
+        plan = planner.plan(seeds)
         layers = plan.layers
         needs = {}
         if wanted:
@@ -773,6 +774,18 @@ def register(cli_group, cli):
                 "Self-check failed: chain entries that are not in-tree specs: %s" % ", ".join(unknown))
         click.echo("Self-check passed: every chain entry is an in-tree spec (%d packages)"
                    % len(set(in_chain)), err=True)
+        check_layers = [[tok for tok in part.split() if tok] for part in text.split(" : ")]
+        br_fail = P.layer_builddep_failures(planner, check_layers, kw["jobs"])
+        if br_fail:
+            shown = []
+            for layer, name, arch, item in br_fail[:40]:
+                shown.append("%s L%d %s: %s" % (name, layer, arch, item))
+            more = "" if len(br_fail) <= 40 else " ... and %d more" % (len(br_fail) - 40)
+            raise click.ClickException(
+                "Self-check failed: %d BuildRequires not provided by the repo, the side tag, or earlier layers: %s%s"
+                % (len(br_fail), "; ".join(shown), more))
+        click.echo("Self-check passed: every build's BuildRequires are provided by the repo, the side tag, or earlier layers (%d layers, %d builds)"
+                   % (len(check_layers), sum(len(layer) for layer in check_layers)), err=True)
         if expand_bumped:
             if kw.get("drop_side_tag_built"):
                 in_chain += sorted(dropped)
