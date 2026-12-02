@@ -856,6 +856,9 @@ class Tooling:
                     if path not in seen:
                         seen.add(path)
                         command += ["--load", self.lua_fixed(path)]
+        # --target and --load can revive host distro macros; keep Oreon evaluation
+        command += ["--undefine", "fedora", "--undefine", "eln", "--undefine", "rhel",
+                    "--define", "oreon 11"]
         return command
 
     def run(self, arch, spec, args, extra=()):
@@ -1287,9 +1290,9 @@ class Resolver:
         owners = self.spec_providers(name, op, want)
         mine = owners & self.chain
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
-            gaps, _missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
-            if gaps:
-                return Resolution(False, gaps, set(), gap_reqs)
+            gaps, missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
+            if gaps or missing:
+                return Resolution(False, gaps, set(missing), gap_reqs)
             return Resolution()
         if mine:
             return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
@@ -1309,10 +1312,13 @@ class Resolver:
                 return "%s %s %s" % (wanted, rop, version)
             return wanted
 
-        def note(wanted, rop, rwant, *, virtual_only=False):
-            if virtual_only and "(" not in wanted:
-                return False
+        def provided_at_all(wanted):
+            return bool(repo_entries(repo, wanted, None, None))
+
+        def note(wanted, rop, rwant):
             if self.served(repo, wanted, rop, rwant):
+                return True
+            if provided_at_all(wanted):
                 return True
             found = self.spec_providers(wanted, rop, rwant)
             if found:
@@ -1320,22 +1326,21 @@ class Resolver:
                 text = require_text(wanted, rop, rwant)
                 for source in found:
                     gap_reqs.setdefault(source, set()).add(text)
-            elif not virtual_only:
-                if rop and rwant is not None and rwant[1]:
-                    missing.add("%s %s %s" % (wanted, rop, rwant[1]))
-                else:
-                    missing.add(wanted)
+                return False
+            if rop and rwant is not None and rwant[1]:
+                missing.add("%s %s %s" % (wanted, rop, rwant[1]))
+            else:
+                missing.add(wanted)
             return False
 
-        def unserved_virtuals(binary):
+        def unserved_requires(binary):
             found = []
             for wanted, rop, rwant in repo.requires.get(binary, ()):
                 if not wanted or wanted.startswith(("rpmlib(", "/")):
                     continue
-                if "(" not in wanted:
+                if self.served(repo, wanted, rop, rwant) or provided_at_all(wanted):
                     continue
-                if not self.served(repo, wanted, rop, rwant):
-                    found.append((wanted, rop, rwant))
+                found.append((wanted, rop, rwant))
             return found
 
         for entry in entries:
@@ -1357,15 +1362,15 @@ class Resolver:
                         continue
                     seen_bins.add(pbin)
                     providers.append(pbin)
-                if providers and any(not unserved_virtuals(pbin) for pbin in providers):
+                if providers and any(not unserved_requires(pbin) for pbin in providers):
                     continue
                 for pbin in providers:
-                    for w2, op2, want2 in unserved_virtuals(pbin):
+                    for w2, op2, want2 in unserved_requires(pbin):
                         key2 = (w2, op2, want2)
                         if key2 in seen:
                             continue
                         seen.add(key2)
-                        note(w2, op2, want2, virtual_only=True)
+                        note(w2, op2, want2)
         return owners, missing, gap_reqs
 
     def base_only(self, repo, name, op, want):
@@ -1647,8 +1652,25 @@ def show(name):
     return name.removesuffix(BOOT)
 
 
-def chain_text(layers):
-    return " : ".join(" ".join(show(name) for name in layer) for layer in layers)
+def chain_text(layers, bootstrap=None):
+    counts = {}
+    for layer in layers:
+        for name in layer:
+            key = show(name)
+            base = key[:-len(BOOT)] if key.endswith(BOOT) else key
+            counts[base] = counts.get(base, 0) + 1
+    parts = []
+    for layer in layers:
+        names = []
+        for name in layer:
+            key = show(name)
+            base = key[:-len(BOOT)] if key.endswith(BOOT) else key
+            if key.endswith(BOOT) or (bootstrap and base in bootstrap and counts.get(base, 0) == 1):
+                names.append(base + BOOT)
+            else:
+                names.append(key)
+        parts.append(" ".join(names))
+    return " : ".join(part for part in parts if part)
 
 
 SWITCH = "%oreon_bootstrap"
@@ -2056,7 +2078,9 @@ class Planner:
         pin_notes = self.cabal_preflight(keep)
         for name, text in pin_notes.items():
             notes[name] = (notes[name] + ", " + text) if name in notes else text
-        return Plan(layers, blocked, graph, notes, done, unresolved, dict(self.warnings), dict(self.bootstrap))
+        boot = {name: args for name, args in self.bootstrap.items()
+                if name in graph or name + BOOT in graph}
+        return Plan(layers, blocked, graph, notes, done, unresolved, dict(self.warnings), boot)
 
     def narrow_probe(self, graph, seeds):
         """Follow %oreon_bootstrap for a package that was only pulled in.
@@ -2135,6 +2159,7 @@ class Planner:
             text = "bootstrap build, not installable yet: " + ", ".join(shown[:8])
             prev = self.fresh_notes.get(name)
             self.fresh_notes[name] = (prev + ", " + text) if prev else text
+            self.bootstrap[name] = ["--with", "bootstrap"]
 
     def _probe_fires(self, spec, gap):
         for req in gap:
@@ -2181,6 +2206,21 @@ class Planner:
                     continue
                 requires.append((parts[0], parts[1].strip(), parts[2].strip()))
             records.append({"name": bname, "evr": (epoch, version, release), "provides": provides, "requires": requires})
+        try:
+            expanded = self.tool.expanded(arch, Path(spec.path), extra)
+            for bin_name, items in files_provides(expanded, spec.name, arch).items():
+                rec = next((row for row in records if row["name"] == bin_name), None)
+                if rec is None:
+                    rec = {"name": bin_name, "evr": (epoch, version, release), "provides": []}
+                    records.append(rec)
+                have = {row[0] for row in rec["provides"]}
+                for item in items:
+                    if item.startswith("glob:") or item in have:
+                        continue
+                    rec["provides"].append((item, "", ""))
+                    have.add(item)
+        except PlanError:
+            pass
         cached[key] = records
         return records
 

@@ -3943,6 +3943,10 @@ def _rpmspec_distro_args() -> list[str]:
     return [
         "--undefine",
         "rhel",
+        "--undefine",
+        "fedora",
+        "--undefine",
+        "eln",
         "--define",
         "oreon 11",
         "--define",

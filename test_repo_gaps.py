@@ -5,9 +5,11 @@ import planner as P
 
 
 class FakeResolver:
-    def __init__(self, repo, providers):
+    def __init__(self, repo, providers, specs=None):
         self.repos = {"x86_64": repo}
         self._providers = providers
+        self.specs = specs or {}
+        self.chain = set()
 
     def served(self, repo, name, op, want):
         return bool(P.repo_entries(repo, name, op, want))
@@ -49,6 +51,57 @@ class RepoBrGaps(unittest.TestCase):
         self.assertEqual(owners, {"zstd"})
         self.assertEqual(missing, set())
         self.assertEqual(gap_reqs, {"zstd": {"pkgconfig(libzstd)"}})
+
+
+    def test_unserved_runtime_require_is_reported(self):
+        repo = P.Repo()
+        repo.provides["git"] = [("=", ("0", "2.56.1", "1"), "git")]
+        repo.requires["git"] = [("perl-Git", "=", ("0", "2.56.1", "1"))]
+        repo.provides["perl-Git"] = [("=", ("0", "2.56.1", "1"), "perl-Git")]
+        repo.requires["perl-Git"] = [("perl(Error)", None, None)]
+        repo.binaries = {"git": "git", "perl-Git": "git"}
+        resolver = FakeResolver(repo, {})
+        owners, missing, gap_reqs = resolver.repo_br_gaps("git", None, None, "x86_64")
+        self.assertEqual(owners, set())
+        self.assertEqual(missing, {"perl(Error)"})
+        self.assertEqual(gap_reqs, {})
+        resolver.chain = set()
+        got = resolver.atom("git", "x86_64") if hasattr(resolver, "atom") else None
+        # FakeResolver has no atom; use the real method
+        resolver.atom = P.Resolver.atom.__get__(resolver, FakeResolver)
+        resolver.spec_runtime = lambda *a, **k: set()
+        resolver.base_only = lambda *a, **k: False
+        got = resolver.atom("git", "x86_64")
+        self.assertEqual(got.unresolved, {"perl(Error)"})
+        self.assertFalse(got.repo_ok)
+        self.assertEqual(got.owners, set())
+
+    def test_broken_provider_source_is_pulled(self):
+        repo = P.Repo()
+        repo.provides["git"] = [("=", ("0", "2.56.1", "1"), "git")]
+        repo.requires["git"] = [("perl-Git", "=", ("0", "2.56.1", "1"))]
+        repo.provides["perl-Git"] = [("=", ("0", "2.56.1", "1"), "perl-Git")]
+        repo.requires["perl-Git"] = [("perl(Error)", None, None)]
+        repo.binaries = {"git": "git", "perl-Git": "git"}
+        resolver = FakeResolver(repo, {"perl(Error)": ["git"]}, specs={"git": object()})
+        owners, missing, gap_reqs = resolver.repo_br_gaps("git", None, None, "x86_64")
+        self.assertEqual(owners, {"git"})
+        self.assertEqual(missing, set())
+        self.assertEqual(gap_reqs, {"git": {"perl(Error)"}})
+
+    def test_version_only_mismatch_is_not_a_gap(self):
+        repo = P.Repo()
+        repo.provides["curl"] = [("=", ("0", "8.23.0", "2.or11"), "curl")]
+        repo.provides["curl(aarch-64)"] = [("=", ("0", "8.23.0", "2.or11"), "curl")]
+        repo.requires["git"] = [("curl(aarch-64)", "=", ("0", "8.16.0", "1.or11"))]
+        repo.provides["git"] = [("=", ("0", "2.56.1", "1"), "git")]
+        repo.binaries = {"git": "git", "curl": "curl"}
+        resolver = FakeResolver(repo, {})
+        owners, missing, gap_reqs = resolver.repo_br_gaps("git", None, None, "x86_64")
+        self.assertEqual(owners, set())
+        self.assertEqual(missing, set())
+        self.assertEqual(gap_reqs, {})
+
 
 
 

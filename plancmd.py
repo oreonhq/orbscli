@@ -726,7 +726,7 @@ def register(cli_group, cli):
                 if kw.get("verbose"):
                     ctx.say(", ".join(sorted(already_built)))
         dropped = already_built
-        text = P.chain_text(layers)
+        text = P.chain_text(layers, plan.bootstrap)
         if kw["split_dir"]:
             folder = kw["split_dir"]
             folder.mkdir(parents=True, exist_ok=True)
@@ -736,7 +736,7 @@ def register(cli_group, cli):
                 glayers, gneeds = P.split_by_group(plan, ctx.group_of, {group}, kw["with_prereqs"])
                 if not glayers:
                     continue
-                (folder / (group + ".chain")).write_text(P.chain_text(glayers) + "\n", encoding="utf-8")
+                (folder / (group + ".chain")).write_text(P.chain_text(glayers, plan.bootstrap) + "\n", encoding="utf-8")
                 count = sum(len(layer) for layer in glayers)
                 index.append("%s\t%d packages\t%d layers\tneeds %s" % (
                     group, count, len(glayers),
