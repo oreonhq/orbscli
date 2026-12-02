@@ -720,6 +720,14 @@ def register(cli_group, cli):
         already_built = set()
         if kw.get("side_tag"):
             already_built = _side_tag_built_names(cli, ctx, kw["side_tag"], ctx.names, kw["jobs"])
+            keep = set()
+            for src in (plan.notes, getattr(plan, "fresh_notes", {}) or {}):
+                for name, note in src.items():
+                    text_note = note if isinstance(note, str) else " ".join(note)
+                    if "lacks provides" in text_note or "spec changed after the last published build" in text_note:
+                        keep.add(P.show(name))
+            if keep:
+                already_built -= keep
             if already_built:
                 layers = [[n for n in layer if P.show(n) not in already_built] for layer in layers]
                 layers = [layer for layer in layers if layer]
@@ -778,9 +786,21 @@ def register(cli_group, cli):
         br_fail = P.layer_builddep_failures(planner, check_layers, kw["jobs"])
         if br_fail:
             shown = []
-            for layer, name, arch, item in br_fail[:40]:
-                shown.append("%s L%d %s: %s" % (name, layer, arch, item))
-            more = "" if len(br_fail) <= 40 else " ... and %d more" % (len(br_fail) - 40)
+            lines = []
+            for layer, name, arch, item in br_fail:
+                line = "%s L%d %s: %s" % (name, layer, arch, item)
+                lines.append(line)
+                if len(shown) < 40:
+                    shown.append(line)
+            log_path = None
+            if kw.get("output"):
+                log_path = Path(kw["output"]).with_name(Path(kw["output"]).stem + "-builddep.txt")
+                log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            more = ""
+            if len(br_fail) > 40:
+                more = " ... and %d more" % (len(br_fail) - 40)
+                if log_path:
+                    more += " (full list: %s)" % log_path
             raise click.ClickException(
                 "Self-check failed: %d BuildRequires not provided by the repo, the side tag, or earlier layers: %s%s"
                 % (len(br_fail), "; ".join(shown), more))
