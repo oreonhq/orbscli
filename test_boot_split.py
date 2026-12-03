@@ -247,7 +247,7 @@ class PublishedNvr(unittest.TestCase):
 
         class Fake:
             done = set()
-            force = {"gcc"}
+            force = set()
             repos = {}
             bootstrap = {}
             edge_reqs = {("emacs", "gcc"): ("libgccjit-devel",), ("zvbi", "gcc"): ("gcc",)}
@@ -350,3 +350,74 @@ class PublishedNvr(unittest.TestCase):
 
         found = P.Planner.chain_br_providers(Fake(), "zvbi", {"zvbi": set(), "gcc": set()})
         self.assertEqual(found, set())
+
+
+class PublishedBootstrap(unittest.TestCase):
+    def _planner(self, published_provides):
+        class Light:
+            flags = ["bootstrap"]
+
+        class Spec:
+            name = "glib2"
+            error = None
+            evr = ("0", "2.90.1", "2.or11")
+            arches = ("x86_64",)
+
+        class Repo:
+            provides = published_provides
+
+        class Store:
+            light = {"glib2": Light()}
+
+            def load(self, name):
+                return Spec()
+
+        class Fake:
+            specs = Store()
+            repos = {"x86_64": Repo()}
+            published_bootstrap = P.Planner.published_bootstrap
+
+            def _boot_records(self, spec, extra):
+                names = ["glib2", "glib2-devel"] if extra else ["glib2", "glib2-devel", "glib2-doc"]
+                return [{"name": name} for name in names]
+
+        return Fake()
+
+    def test_missing_full_only_package_at_current_nvr(self):
+        evr = ("0", "2.90.1", "2.or11")
+        old = ("0", "2.90.1", "1.or11")
+        fake = self._planner({"glib2-doc": [("=", old, "glib2-doc")]})
+        self.assertTrue(fake.published_bootstrap("glib2"))
+        fake = self._planner({"glib2-doc": [("=", evr, "glib2-doc")]})
+        self.assertFalse(fake.published_bootstrap("glib2"))
+
+    def test_forced_provider_still_orders_consumers(self):
+        class Store(dict):
+            def done(self, name, repos):
+                return True
+
+        class Spec:
+            name = "emacs"
+            arches = ("x86_64",)
+
+        class Resolver:
+            def spec_providers(self, atom, op, want):
+                return set()
+
+            def served(self, repo, atom, op, want):
+                return True
+
+        class Fake:
+            specs = Store({"emacs": Spec(), "glib2": object()})
+            repos = {"x86_64": type("Repo", (), {"provides": {"pkgconfig(gio-2.0)": [("=", ("0", "1", "1"), "glib2-devel")]},
+                                                 "binaries": {"glib2-devel": "glib2"}})()}
+            arches = ("x86_64",)
+            force = {"glib2"}
+            resolver = Resolver()
+            dynamic_cache = {}
+
+            def own_requirements(self, spec, dynamic=None):
+                return {"x86_64": ["pkgconfig(gio-2.0)"]}
+
+        found = P.Planner.chain_br_providers(Fake(), "emacs", {"emacs": set(), "glib2": set()})
+        self.assertEqual(found, {"glib2"})

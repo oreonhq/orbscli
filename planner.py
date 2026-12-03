@@ -2176,10 +2176,42 @@ class Planner:
         else:
             self.edge_reqs[(name, owner)].add(item)
 
+    def published_bootstrap(self, name):
+        """True when the published build of the current NVR is the bootstrap form.
+
+        The full build emits packages that --with bootstrap drops, and the
+        repos hold the current NVR without some of them.
+        """
+        store = self.specs
+        light = getattr(store, "light", {}).get(name)
+        if light is None or "bootstrap" not in (getattr(light, "flags", None) or ()):
+            return False
+        spec = store.load(name)
+        if spec.error or spec.evr is None:
+            return False
+        try:
+            full = {row["name"] for row in self._boot_records(spec, ())}
+            boot = {row["name"] for row in self._boot_records(spec, worker_bootstrap_args())}
+        except Exception:
+            return False
+        evr = tuple(spec.evr)
+        for arch in spec.arches:
+            repo = self.repos.get(arch)
+            if repo is None:
+                continue
+            for binary in sorted(full - boot):
+                if not any(entry[1] == evr and (len(entry) < 3 or entry[2] == binary)
+                           for entry in repo.provides.get(binary, ())):
+                    return True
+        return False
+
     def prepare(self, name):
         store = self.specs
         if store.done(name, self.repos) and name not in self.force:
-            return None
+            if not self.published_bootstrap(name):
+                return None
+            self.force.add(name)
+            self.fresh_notes[name] = "published build of " + name + " is the bootstrap form, rebuilding"
         spec = store.load(name)
         self.resolver.refresh(spec)
         if self.dynamic and spec.dynamic and not spec.error:
@@ -2966,13 +2998,23 @@ class Planner:
                 atom, op, want = split_atom(item)
                 if not atom or atom.startswith("%") or atom.startswith("("):
                     continue
-                providers = self.resolver.spec_providers(atom, op, want)
+                providers = set(self.resolver.spec_providers(atom, op, want))
+                forced = getattr(self, "force", None) or ()
+                if forced:
+                    for arch in self.arches:
+                        repo = self.repos.get(arch)
+                        if repo is None:
+                            continue
+                        for entry in repo_entries(repo, atom, op, want):
+                            source = repo.binaries.get(entry[2] if len(entry) > 2 else None)
+                            if source in forced and source in self.specs:
+                                providers.add(source)
                 for provider in providers & pool:
                     if provider == name or provider == name + BOOT:
                         continue
                     if provider in found:
                         continue
-                    if nvr_is_published(self, provider):
+                    if provider not in (getattr(self, "force", None) or ()) and nvr_is_published(self, provider):
                         repos = [self.repos[arch] for arch in self.arches if arch in self.repos]
                         if repos and all(self.resolver.served(repo, atom, op, want) for repo in repos):
                             continue

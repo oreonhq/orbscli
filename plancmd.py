@@ -724,7 +724,7 @@ def register(cli_group, cli):
             for src in (plan.notes, getattr(plan, "fresh_notes", {}) or {}):
                 for name, note in src.items():
                     text_note = note if isinstance(note, str) else " ".join(note)
-                    if "lacks provides" in text_note or "spec changed after the last published build" in text_note:
+                    if "lacks provides" in text_note or "bootstrap form" in text_note or "spec changed after the last published build" in text_note:
                         keep.add(P.show(name))
             if keep:
                 already_built -= keep
