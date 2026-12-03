@@ -727,16 +727,7 @@ def register(cli_group, cli):
                     if "lacks provides" in text_note or "spec changed after the last published build" in text_note:
                         keep.add(P.show(name))
             if keep:
-                evr_in_tag = set()
-                for name in keep:
-                    evr, rpm_name, error = ctx.specs.evr(name)
-                    if error or evr is None:
-                        continue
-                    if all(any(P.evr_compare(tuple(evr), tuple(item)) <= 0
-                               for item in (ctx.repos[arch].sources.get(rpm_name) or ()))
-                           for arch in ctx.arches if arch in ctx.repos):
-                        evr_in_tag.add(name)
-                already_built -= (keep - evr_in_tag)
+                already_built -= keep
             if already_built:
                 layers = [[n for n in layer if P.show(n) not in already_built] for layer in layers]
                 layers = [layer for layer in layers if layer]
