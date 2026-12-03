@@ -1579,6 +1579,21 @@ class Resolver:
         return sorted(out)
 
 
+def nvr_is_published(planner, name):
+    """True when the spec's current NVR is already in the merged repos on every arch."""
+    name = show(name)
+    store = getattr(planner, "specs", None)
+    repos = getattr(planner, "repos", None)
+    if store is None or repos is None:
+        return False
+    if hasattr(store, "done") and name in store:
+        return bool(store.done(name, repos))
+    spec = store.get(name) if hasattr(store, "get") else None
+    if spec is None or getattr(spec, "evr", None) is None or not hasattr(spec, "error"):
+        return False
+    return published(spec, repos)
+
+
 def published(spec, repos):
     if spec.error or spec.evr is None:
         return False
@@ -2952,9 +2967,16 @@ class Planner:
                 if not atom or atom.startswith("%") or atom.startswith("("):
                     continue
                 providers = self.resolver.spec_providers(atom, op, want)
-                found |= providers & pool
-        found.discard(name)
-        found.discard(name + BOOT)
+                for provider in providers & pool:
+                    if provider == name or provider == name + BOOT:
+                        continue
+                    if provider in found:
+                        continue
+                    if nvr_is_published(self, provider):
+                        repos = [self.repos[arch] for arch in self.arches if arch in self.repos]
+                        if repos and all(self.resolver.served(repo, atom, op, want) for repo in repos):
+                            continue
+                    found.add(provider)
         return found
 
 
@@ -3106,7 +3128,13 @@ class Planner:
         cached[spec.name] = changed
         return changed
 
+    def nvr_published(self, name):
+        """True when the spec's current NVR is already in the merged repos on every arch."""
+        return nvr_is_published(self, name)
+
     def handler_needs_bootstrap(self, name):
+        if nvr_is_published(self, name):
+            return False
         spec = self.specs[name]
         if not self.bootstrap_changes(spec):
             return False

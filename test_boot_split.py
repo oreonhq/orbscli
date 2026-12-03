@@ -197,3 +197,156 @@ class ChainText(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             P.parse_manual_chain("gtk3#boot : colord : gtk3")
         self.assertEqual(str(caught.exception), "gtk3#boot already includes the full build")
+
+
+class PublishedNvr(unittest.TestCase):
+    def test_nvr_published_follows_store_done(self):
+        class Store:
+            def __contains__(self, name):
+                return name == "gcc"
+
+            def done(self, name, repos):
+                return name == "gcc"
+
+        class Fake:
+            specs = Store()
+            repos = {"x86_64": object(), "aarch64": object()}
+
+        self.assertTrue(P.Planner.nvr_published(Fake(), "gcc"))
+        self.assertFalse(P.Planner.nvr_published(Fake(), "glibc"))
+
+    def test_handler_skips_bootstrap_when_nvr_is_published(self):
+        class Store:
+            def __contains__(self, name):
+                return name == "gcc"
+
+            def done(self, name, repos):
+                return True
+
+            def __getitem__(self, name):
+                raise AssertionError("published nvr must not inspect the spec for bootstrap")
+
+        class Fake:
+            specs = Store()
+            repos = {"x86_64": object(), "aarch64": object()}
+            nvr_published = P.Planner.nvr_published
+
+        self.assertFalse(P.Planner.handler_needs_bootstrap(Fake(), "gcc"))
+
+    def test_split_ahead_leaves_a_published_nvr_as_one_full_build(self):
+        class Spec:
+            flags = ("bootstrap",)
+            path = "gcc.spec"
+
+        class Store(dict):
+            def __contains__(self, name):
+                return dict.__contains__(self, name)
+
+            def done(self, name, repos):
+                return name == "gcc"
+
+        class Fake:
+            done = set()
+            force = {"gcc"}
+            repos = {}
+            bootstrap = {}
+            edge_reqs = {("emacs", "gcc"): ("libgccjit-devel",), ("zvbi", "gcc"): ("gcc",)}
+            specs = Store({"gcc": Spec(), "emacs": Spec(), "zvbi": Spec()})
+            split_ahead = P.Planner.split_ahead
+            force_bootstrap = P.Planner.force_bootstrap
+            nvr_published = P.Planner.nvr_published
+            _boot_dep_ok = P.Planner._boot_dep_ok
+
+            def handler_needs_bootstrap(self, name):
+                if self.nvr_published(name):
+                    return False
+                return name == "gcc"
+
+            def bootstrap_gap_owners(self, name):
+                return {"some-dep"} if name == "gcc" else set()
+
+            def alt_owners(self, name):
+                return set()
+
+            def _boot_satisfies(self, spec, extra, reqs):
+                return "gcc" in reqs
+
+        planner = Fake()
+        P.has_switch = lambda spec: True
+        P.alt_args = lambda spec: ["--with", "bootstrap"]
+        graph = {
+            "some-dep": set(),
+            "gcc": {"some-dep"},
+            "zvbi": {"gcc"},
+            "emacs": {"gcc"},
+        }
+        planner.split_ahead(graph, {}, {})
+        self.assertNotIn("gcc#boot", graph)
+        self.assertEqual(graph["gcc"], {"some-dep"})
+        self.assertEqual(graph["zvbi"], {"gcc"})
+        self.assertEqual(graph["emacs"], {"gcc"})
+        self.assertNotIn("gcc", planner.bootstrap)
+
+    def test_chain_br_keeps_unserved_published_provider(self):
+        class Store(dict):
+            def done(self, name, repos):
+                return name == "gcc"
+
+        class Spec:
+            name = "emacs"
+            arches = ("x86_64", "aarch64")
+
+        class Resolver:
+            def spec_providers(self, atom, op, want):
+                if atom in {"gcc", "libgccjit-devel"}:
+                    return {"gcc"}
+                return set()
+
+            def served(self, repo, atom, op, want):
+                return atom == "gcc"
+
+        class Fake:
+            specs = Store({"emacs": Spec(), "gcc": object()})
+            repos = {"x86_64": object(), "aarch64": object()}
+            arches = ("x86_64", "aarch64")
+            resolver = Resolver()
+            dynamic_cache = {}
+            nvr_published = P.Planner.nvr_published
+            chain_br_providers = P.Planner.chain_br_providers
+
+            def own_requirements(self, spec, dynamic=None):
+                return {arch: ["gcc", "libgccjit-devel"] for arch in spec.arches}
+
+        found = P.Planner.chain_br_providers(Fake(), "emacs", {"emacs": set(), "gcc": set()})
+        self.assertEqual(found, {"gcc"})
+
+    def test_chain_br_skips_served_published_provider(self):
+        class Store(dict):
+            def done(self, name, repos):
+                return name == "gcc"
+
+        class Spec:
+            name = "zvbi"
+            arches = ("x86_64", "aarch64")
+
+        class Resolver:
+            def spec_providers(self, atom, op, want):
+                return {"gcc"} if atom == "gcc" else set()
+
+            def served(self, repo, atom, op, want):
+                return atom == "gcc"
+
+        class Fake:
+            specs = Store({"zvbi": Spec(), "gcc": object()})
+            repos = {"x86_64": object(), "aarch64": object()}
+            arches = ("x86_64", "aarch64")
+            resolver = Resolver()
+            dynamic_cache = {}
+            nvr_published = P.Planner.nvr_published
+            chain_br_providers = P.Planner.chain_br_providers
+
+            def own_requirements(self, spec, dynamic=None):
+                return {arch: ["gcc"] for arch in spec.arches}
+
+        found = P.Planner.chain_br_providers(Fake(), "zvbi", {"zvbi": set(), "gcc": set()})
+        self.assertEqual(found, set())
