@@ -39,10 +39,11 @@ class SourceMetadataError(RuntimeError):
     pass
 
 
-def _pyproject_script(name):
+def _pyproject_script(name, tree=None):
     candidates = [
         Path('/usr/lib/rpm/oreon') / name,
         Path('/usr/lib/rpm/redhat') / name,
+        *([Path(tree) / 'pyproject-rpm-macros' / name] if tree else []),
         Path(__file__).resolve().parent.parent
         / 'rpm-specfiles' / 'oreon-11-rp1' / 'pyproject-rpm-macros' / name,
     ]
@@ -1896,11 +1897,11 @@ def poetry_project(poetry, environment):
             'dependencies': required, 'optional-dependencies': optional}
 
 
-def python_metadata(source, command, environment, toxenv=None, scm_version=None):
+def python_metadata(source, command, environment, toxenv=None, scm_version=None, tree=None):
     words = shlex.split(command)
     if words and words[-1] == '>&2':
         words.pop()
-    script = _pyproject_script('pyproject_buildrequires.py')
+    script = _pyproject_script('pyproject_buildrequires.py', tree)
     script_directory = script.parent
     if not script.is_file():
         raise SourceMetadataError('Install pyproject-rpm-macros to parse generator arguments')
@@ -2581,7 +2582,7 @@ def evaluate(cli, spec, arch, expanded, binaries, python_version=None, archive_c
             if len(variant_words) == 1:
                 generator_variant = Path(variant_words[0]).name
         requirements, project = python_metadata(python_source, python[1], environment, toxenv[1] if toxenv else None,
-                                                scm[1] if scm else None)
+                                                scm[1] if scm else None, spec.parent.parent)
         environment = project['environment']
         prefix = 'python' + project['pkgversion'] + '-'
         if project['version'] is None:
