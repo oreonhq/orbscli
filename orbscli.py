@@ -3910,6 +3910,11 @@ _LUA_MODULE_NAMES = ("oreon.common", "oreon.srpm.python", "oreon.srpm.fonts",
                      "oreon.srpm.forge", "oreon.srpm._forge_util", "oreon.rpm.pyproject_getopt")
 
 
+def _lua_load(name: str, module: Path) -> str:
+    return ('(package.loaded["%s"] or (function() package.loaded["%s"] = dofile("%s") '
+            'return package.loaded["%s"] end)())' % (name, name, module, name))
+
+
 def _distro_lua_dir(spec_root: Path, tmp: Path) -> str | None:
     """Copy the tree's lua modules into a cwd rpm's ./?.lua path can require."""
     lua_dir = Path(tmp) / "oreon-lua"
@@ -3924,7 +3929,7 @@ def _distro_lua_dir(spec_root: Path, tmp: Path) -> str | None:
         for name in _LUA_MODULE_NAMES:
             module = lua_dir / (name.replace(".", "/") + ".lua")
             text = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
-                          'dofile("%s")' % module, text)
+                          _lua_load(name, module).replace("\\", "\\\\"), text)
         d.write_text(text, encoding="utf-8")
         made = True
     return str(lua_dir) if made else None

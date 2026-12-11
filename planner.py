@@ -829,7 +829,7 @@ class Tooling:
                         if not module.is_file():
                             continue
                         rewritten = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
-                                           'dofile("%s")' % module, rewritten)
+                                           self.cli._lua_load(name, module).replace("\\", "\\\\"), rewritten)
                     if rewritten != text:
                         out = self.lua_dir / "macros"
                         out.mkdir(parents=True, exist_ok=True)
