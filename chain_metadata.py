@@ -39,7 +39,11 @@ class SourceMetadataError(RuntimeError):
     pass
 
 
+_pyproject_tree = None
+
+
 def _pyproject_script(name, tree=None):
+    tree = tree or _pyproject_tree
     candidates = [
         Path('/usr/lib/rpm/oreon') / name,
         Path('/usr/lib/rpm/redhat') / name,
@@ -1901,6 +1905,9 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
     words = shlex.split(command)
     if words and words[-1] == '>&2':
         words.pop()
+    global _pyproject_tree
+    if tree:
+        _pyproject_tree = tree
     script = _pyproject_script('pyproject_buildrequires.py', tree)
     script_directory = script.parent
     if not script.is_file():
