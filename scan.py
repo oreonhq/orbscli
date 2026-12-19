@@ -106,6 +106,26 @@ def host_macros(loads=()):
     return out
 
 
+_OREON_FILES = re.compile(r"(?m)^%oreon_files\b[^\n]*$")
+_OREON_FILES_ARGS = re.compile(r"%oreon_files(?:[ \t]+-n[ \t]+(\S+)|[ \t]+([^\s-]\S*))?[ \t]*")
+
+
+def oreon_files_sections(raw, rpm_name, path):
+    """Rewrite %oreon_files lines into the %files -f lines the macro expands to, so the scan sees their sections."""
+    def rewrite(match):
+        args = _OREON_FILES_ARGS.fullmatch(match[0])
+        if args is None:
+            raise ValueError("%s: cannot parse %r; %%oreon_files takes no argument, one subpackage name, or -n NAME" % (path, match[0]))
+        named, sub = args[1], args[2]
+        if named:
+            listed = rpm_name + "-devel.files" if named == rpm_name + "-devel" else rpm_name + "-" + named + ".files"
+            return "%%files -n %s -f %%{_builddir}/%s" % (named, listed)
+        if sub:
+            return "%%files %s -f %%{_builddir}/%s-%s.files" % (sub, rpm_name, sub)
+        return "%%files -f %%{_builddir}/%s.files" % rpm_name
+    return _OREON_FILES.sub(rewrite, raw)
+
+
 def scan_spec(root, name):
     path = Path(root) / name / (name + ".spec")
     spec = P.Spec(name, str(path))
@@ -236,7 +256,7 @@ def scan_spec(root, name):
                     else:
                         provides[current].append([item, "", ""])
     text = []
-    for section in P._RE_SECTION.finditer(raw):
+    for section in P._RE_SECTION.finditer(oreon_files_sections(raw, rpm_name, path)):
         args = expand(section[1], macros)
         target = P.binary_name(args, rpm_name)
         if "%" in target:
@@ -347,7 +367,7 @@ class SpecStore:
         def one(name):
             light = self.light[name]
             try:
-                out = self.tool.run("x86_64", Path(light.path), ["-q", "--qf", P._FMT])
+                out = self.tool.query("x86_64", Path(light.path), "binaries", P._FMT)
             except (P.PlanError, OSError, ValueError):
                 return None
             found = {}

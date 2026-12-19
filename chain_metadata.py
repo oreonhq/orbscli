@@ -19,9 +19,9 @@ import shlex
 import shutil
 import subprocess
 import sys
-import contextlib
 import tarfile
 import tempfile
+import threading
 import tokenize
 import tomllib
 from urllib.parse import urlsplit
@@ -39,15 +39,10 @@ class SourceMetadataError(RuntimeError):
     pass
 
 
-_pyproject_tree = None
-
-
-def _pyproject_script(name, tree=None):
-    tree = tree or _pyproject_tree
+def _pyproject_script(name):
     candidates = [
         Path('/usr/lib/rpm/oreon') / name,
         Path('/usr/lib/rpm/redhat') / name,
-        *([Path(tree) / 'pyproject-rpm-macros' / name] if tree else []),
         Path(__file__).resolve().parent.parent
         / 'rpm-specfiles' / 'oreon-11-rp1' / 'pyproject-rpm-macros' / name,
     ]
@@ -331,8 +326,42 @@ def maven_declared_poms(cli, expanded, binaries, directory, filelists):
     return provided
 
 
+_OVERRIDES = threading.local()
+
+
+def dependency_overrides(expanded):
+    found = {}
+    for line in re.findall(r"(?m)^\s*echo '([^']+)' >> \S*dep-overrides\S*$", expanded or ''):
+        parts = line.removesuffix(':br_only').split(':')
+        if len(parts) < 2:
+            continue
+        found.setdefault(canonicalize_name(parts[0]), []).append(
+            {'action': parts[1], 'value': parts[2] if len(parts) > 2 else None})
+    return found
+
+
+def _apply_overrides(requirement):
+    rules = getattr(_OVERRIDES, 'rules', None) or {}
+    chosen = rules.get(canonicalize_name(requirement.name))
+    if not chosen:
+        return requirement
+    if any(item['action'] == 'ignore' for item in chosen):
+        return None
+    location = _pyproject_script('pyproject_dependency_overrides.py')
+    module_spec = importlib.util.spec_from_file_location('orbscli_pyproject_dependency_overrides', location)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    requirement = Requirement(str(requirement))
+    requirement.specifier = SpecifierSet(','.join(
+        str(item) for item in module.apply_overrides_to_specifiers(list(requirement.specifier), chosen)))
+    return requirement
+
+
 def python_requirement(value, environment, extras=(), pkgversion="3"):
     requirement = Requirement(value)
+    requirement = _apply_overrides(requirement)
+    if requirement is None:
+        return []
     if requirement.url:
         raise SourceMetadataError('Direct URL dependency needs an RPM provider: ' + value)
     if requirement.marker and not any(requirement.marker.evaluate({**environment, 'extra': extra})
@@ -387,501 +416,37 @@ def _stub_cargo_targets(folder):
                 target.write_text('')
 
 
+UNPACK_WORKER = Path(__file__).with_name('unpacktar.py')
+SETUP_PROBE = Path(__file__).resolve().with_name('setup_probe.py')
+SETUP_MARK = 'ORBSCLI_SETUP_RESULT '
+
+
 def setup_metadata(source, environment=None):
-    """Interpret declarative setup() values. Never execute setup.py."""
-    result = {}
-    path = source / 'setup.cfg'
-    if path.is_file():
-        config = configparser.ConfigParser(interpolation=None)
-        config.read(path)
-        for key in ('name', 'version'):
-            if config.has_option('metadata', key):
-                result[key] = config.get('metadata', key)
-        for key in ('install_requires', 'setup_requires'):
-            if config.has_option('options', key):
-                result[key] = [line.strip() for line in config.get('options', key).splitlines() if line.strip()]
-        if config.has_section('options.extras_require'):
-            result['extras_require'] = {k: [line.strip() for line in v.splitlines() if line.strip()]
-                                      for k, v in config.items('options.extras_require')}
-        version = result.get('version', '')
-        if version.startswith('attr:'):
-            dotted = version.removeprefix('attr:').strip().split('.')
-            attribute = dotted.pop()
-            if not dotted or not all(part.isidentifier() for part in [*dotted, attribute]):
-                raise SourceMetadataError('Invalid setuptools version attribute: ' + version)
-            module = Path(*dotted)
-            modules = [base / module.with_suffix('.py') for base in (source, source / 'src', source / 'lib')]
-            modules += [base / module / '__init__.py' for base in (source, source / 'src', source / 'lib')]
-            modules = [path for path in modules if path.is_file()]
-            if len(modules) != 1:
-                raise SourceMetadataError('Cannot locate setuptools version attribute: ' + version)
-            declarations = []
-            for node in ast.parse(_read_python_source(modules[0])).body:
-                if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == attribute for target in node.targets):
-                    declarations.append(ast.literal_eval(node.value))
-                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == attribute:
-                    declarations.append(ast.literal_eval(node.value))
-            if len(declarations) != 1 or not isinstance(declarations[0], str):
-                raise SourceMetadataError('Setuptools version attribute is not a unique string literal: ' + version)
-            result['version'] = declarations[0]
-    path = source / 'setup.py'
-    if not path.is_file():
-        return result
-    tree = ast.parse(_read_python_source(path))
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    def conditional_operation(node):
-        parent = parents.get(node)
-        while parent is not None:
-            if isinstance(parent, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)):
-                return True
-            parent = parents.get(parent)
-        return False
-    variables = {}
-    evaluated_assignments = set()
-    evaluated_mutations = set()
-    environment = environment or default_environment()
-    python_version = tuple(int(part) for part in environment.get('python_full_version', environment['python_version']).split('.')[:3])
-    def condition(node):
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return not condition(node.operand)
-        if isinstance(node, ast.Name) and isinstance(variables.get(node.id), bool):
-            return variables[node.id]
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == 'startswith' and len(node.args) == 1):
-            receiver = value(node.func.value)
-            argument = value(node.args[0])
-            if isinstance(receiver, str) and isinstance(argument, str):
-                return receiver.startswith(argument)
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-            values = [condition(item) for item in node.values]
-            return all(values) if isinstance(node.op, ast.And) else any(values)
-        if isinstance(node, ast.Compare) and len(node.ops) == len(node.comparators) == 1:
-            left = node.left
-            if (isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name)
-                    and left.value.id == 'sys' and left.attr == 'version_info'
-                    and isinstance(node.comparators[0], (ast.Tuple, ast.List))
-                    and all(isinstance(item, ast.Constant) and isinstance(item.value, int)
-                            for item in node.comparators[0].elts)):
-                actual, expected = python_version, tuple(item.value for item in node.comparators[0].elts)
-                op = node.ops[0]
-                for kind, answer in ((ast.GtE, actual >= expected), (ast.Gt, actual > expected),
-                                     (ast.LtE, actual <= expected), (ast.Lt, actual < expected),
-                                     (ast.Eq, actual == expected), (ast.NotEq, actual != expected)):
-                    if isinstance(op, kind):
-                        return answer
-            if (isinstance(left, ast.Subscript) and isinstance(left.value, ast.Attribute)
-                    and isinstance(left.value.value, ast.Name) and left.value.value.id == 'sys'
-                    and left.value.attr == 'version_info' and isinstance(left.slice, ast.Constant)
-                    and isinstance(left.slice.value, int) and 0 <= left.slice.value < len(python_version)
-                    and isinstance(node.comparators[0], ast.Constant) and isinstance(node.comparators[0].value, int)):
-                actual, expected = python_version[left.slice.value], node.comparators[0].value
-                op = node.ops[0]
-                for kind, answer in ((ast.GtE, actual >= expected), (ast.Gt, actual > expected),
-                                     (ast.LtE, actual <= expected), (ast.Lt, actual < expected),
-                                     (ast.Eq, actual == expected), (ast.NotEq, actual != expected)):
-                    if isinstance(op, kind):
-                        return answer
-            if (isinstance(left, ast.Attribute) and isinstance(left.value, ast.Attribute)
-                    and isinstance(left.value.value, ast.Name) and left.value.value.id == 'sys'
-                    and left.value.attr == 'version_info'
-                    and left.attr in ('major', 'minor', 'micro')
-                    and isinstance(node.comparators[0], ast.Constant) and isinstance(node.comparators[0].value, int)):
-                actual, expected = {'major': python_version[0], 'minor': python_version[1],
-                                    'micro': python_version[2]}[left.attr], node.comparators[0].value
-                op = node.ops[0]
-                for kind, answer in ((ast.GtE, actual >= expected), (ast.Gt, actual > expected),
-                                     (ast.LtE, actual <= expected), (ast.Lt, actual < expected),
-                                     (ast.Eq, actual == expected), (ast.NotEq, actual != expected)):
-                    if isinstance(op, kind):
-                        return answer
-        raise SourceMetadataError('Non-declarative setup.py condition: ' + ast.unparse(node))
-    def imported_literal(module, name, seen=()):
-        if module in seen or not module.is_file() or not module.resolve().is_relative_to(source.resolve()):
-            raise SourceMetadataError('Cannot resolve setup.py import: ' + str(module))
-        for declaration in ast.parse(_read_python_source(module)).body:
-            if isinstance(declaration, ast.Assign) and any(isinstance(target, ast.Name) and target.id == name for target in declaration.targets):
-                return ast.literal_eval(declaration.value)
-            if isinstance(declaration, ast.ImportFrom) and declaration.level == 1:
-                for alias in declaration.names:
-                    if alias.asname == name or alias.asname is None and alias.name == name:
-                        target = module.parent / (declaration.module or '').replace('.', '/')
-                        return imported_literal(target.with_suffix('.py'), alias.name, (*seen, module))
-        raise SourceMetadataError('Cannot resolve setup.py import: ' + name)
-    class SourceFile:
-        def __init__(self, name):
-            path = (source / name).resolve()
-            if not path.is_relative_to(source.resolve()) or not path.is_file():
-                raise SourceMetadataError('Invalid setup metadata input: ' + name)
-            self.text = path.read_text()
-        def __iter__(self):
-            return iter(self.text.splitlines(keepends=True))
-    dependency_keys = {'install_requires', 'setup_requires', 'extras_require'}
-    def non_dependency_mapping(name):
-        assignments = [operation for operation in ast.walk(tree) if isinstance(operation, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == name for target in operation.targets)]
-        return bool(assignments) and all(conditional_operation(operation)
-            and isinstance(operation.value, ast.Dict)
-            and all(isinstance(key, ast.Constant) and isinstance(key.value, str)
-                    and key.value not in dependency_keys for key in operation.value.keys)
-            for operation in assignments)
-    def value(node):
-        if isinstance(node, ast.Constant):
-            return node.value
-        if isinstance(node, ast.Name):
-            if node.id in variables:
-                return variables[node.id]
-            if node.id == '__file__':
-                return str(source / 'setup.py')
-            if non_dependency_mapping(node.id):
-                return {}
-        if isinstance(node, ast.Subscript):
-            try:
-                return value(node.value)[value(node.slice)]
-            except (KeyError, IndexError, TypeError) as error:
-                raise SourceMetadataError('Unresolved setup.py source value: ' + ast.unparse(node)) from error
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            return [value(n) for n in node.elts]
-        if isinstance(node, ast.ListComp) and len(node.generators) == 1:
-            generator = node.generators[0]
-            if isinstance(generator.target, ast.Name) and not generator.is_async:
-                name = generator.target.id
-                existed, previous = name in variables, variables.get(name)
-                result = []
-                try:
-                    for item in value(generator.iter):
-                        variables[name] = item
-                        if all(condition(test) for test in generator.ifs):
-                            result.append(value(node.elt))
-                finally:
-                    if existed:
-                        variables[name] = previous
-                    else:
-                        variables.pop(name, None)
-                return result
-        if isinstance(node, ast.Dict):
-            result = {}
-            for key, item in zip(node.keys, node.values):
-                if key is None:
-                    try:
-                        result.update(value(item))
-                    except (SourceMetadataError, TypeError):
-                        continue
-                else:
-                    try:
-                        result[value(key)] = value(item)
-                    except (SourceMetadataError, TypeError):
-                        continue
-            return result
-        if isinstance(node, ast.Compare):
-            return condition(node)
-        if isinstance(node, ast.IfExp):
-            return value(node.body if condition(node.test) else node.orelse)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return value(node.left) + value(node.right)
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and ast.unparse(node.func) == 'os.path.join':
-                parts = [value(argument) for argument in node.args]
-                if parts and all(isinstance(part, str) for part in parts):
-                    return os.path.join(*parts)
-            if isinstance(node.func, ast.Attribute) and ast.unparse(node.func) == 'os.path.dirname' and len(node.args) == 1:
-                path = value(node.args[0])
-                if isinstance(path, str):
-                    return os.path.dirname(path)
-            if isinstance(node.func, ast.Attribute) and ast.unparse(node.func) == 'os.path.abspath' and len(node.args) == 1:
-                path = value(node.args[0])
-                if isinstance(path, str):
-                    candidate = Path(path)
-                    if not candidate.is_absolute():
-                        candidate = source / candidate
-                    return str(candidate.resolve())
-            if isinstance(node.func, ast.Name) and node.func.id in {
-                    item.name for item in tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}:
-                return source_requirements(node)
-            if isinstance(node.func, ast.Name) and node.func.id == 'open' and 1 <= len(node.args) <= 2:
-                if len(node.args) == 2 and not (isinstance(node.args[1], ast.Constant) and node.args[1].value == 'r'):
-                    raise SourceMetadataError('Unsupported setup.py file mode: ' + ast.unparse(node))
-                return SourceFile(value(node.args[0]))
-            if isinstance(node.func, ast.Name) and node.func.id == 'load' and len(node.args) == 1:
-                file = value(node.args[0])
-                if isinstance(file, SourceFile):
-                    return json.loads(file.text)
-            if isinstance(node.func, ast.Name) and node.func.id == 'str' and len(node.args) == 1:
-                return str(value(node.args[0]))
-            if isinstance(node.func, ast.Attribute):
-                if isinstance(node.func.value, ast.Name) and node.func.value.id == 're' and node.func.attr == 'search':
-                    return re.search(*(value(argument) for argument in node.args))
-                receiver = value(node.func.value)
-                if isinstance(receiver, SourceFile) and node.func.attr in ('read', 'readlines') and not node.args:
-                    return receiver.text if node.func.attr == 'read' else receiver.text.splitlines(keepends=True)
-                if isinstance(receiver, re.Match) and node.func.attr == 'group':
-                    return receiver.group(*(value(argument) for argument in node.args))
-                if isinstance(receiver, str) and node.func.attr in ('splitlines', 'strip') and not node.args:
-                    return getattr(receiver, node.func.attr)()
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'dict':
-            result = {}
-            for keyword in node.keywords:
-                if keyword.arg is None:
-                    try:
-                        result.update(value(keyword.value))
-                    except (SourceMetadataError, TypeError):
-                        continue
-                else:
-                    try:
-                        result[keyword.arg] = value(keyword.value)
-                    except (SourceMetadataError, TypeError):
-                        continue
-            return result
-        raise SourceMetadataError('Non-declarative setup.py dependency expression: ' + ast.unparse(node))
-    def source_version(node):
-        if isinstance(node, ast.Name):
-            assignments = [assignment.value for assignment in tree.body if isinstance(assignment, ast.Assign)
-                           and any(isinstance(target, ast.Name) and target.id == node.id
-                                   for target in assignment.targets)]
-            if len(assignments) == 1:
-                node = assignments[0]
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            raise SourceMetadataError('Cannot resolve dynamic setup.py version: ' + ast.unparse(node))
-        functions = [item for item in tree.body
-                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == node.func.id]
-        if len(functions) != 1:
-            raise SourceMetadataError('Cannot identify setup.py version function: ' + node.func.id)
-        paths = {call.args[0].value for call in ast.walk(functions[0])
-                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'open'
-                 and len(call.args) == 1 and isinstance(call.args[0], ast.Constant)
-                 and isinstance(call.args[0].value, str)}
-        attributes = {node.value.attr for node in ast.walk(functions[0])
-                      if isinstance(node, ast.Return) and isinstance(node.value, ast.Attribute)}
-        for imported in ast.walk(functions[0]):
-            if isinstance(imported, ast.Import):
-                paths.update(alias.name.replace('.', '/') + '.py' for alias in imported.names
-                             if alias.name.split('.')[0] in {node.value.value.id for node in ast.walk(functions[0])
-                                                             if isinstance(node, ast.Return)
-                                                              and isinstance(node.value, ast.Attribute)
-                                                              and isinstance(node.value.value, ast.Name)})
-        versions = set()
-        for filename in paths:
-            path = (source / filename).resolve()
-            if not path.is_relative_to(source.resolve()) or not path.is_file():
-                continue
-            try:
-                module = ast.parse(_read_python_source(path))
-            except (OSError, SyntaxError):
-                continue
-            for declaration in ast.walk(module):
-                if isinstance(declaration, ast.Assign) and any(
-                        isinstance(target, ast.Name) and target.id in {'version', '__version__', *attributes}
-                        for target in declaration.targets):
-                    try:
-                        literal = ast.literal_eval(declaration.value)
-                    except (ValueError, TypeError, SyntaxError):
-                        continue
-                    if isinstance(literal, str):
-                        versions.add(literal)
-        if len(versions) != 1:
-            raise SourceMetadataError('Cannot identify one literal version in setup.py source inputs: ' + node.func.id)
-        return versions.pop()
-    def source_requirements(node):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            raise SourceMetadataError('Cannot resolve setup.py requirement helper: ' + ast.unparse(node))
-        functions = [item for item in tree.body
-                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == node.func.id]
-        if len(functions) != 1:
-            raise SourceMetadataError('Cannot identify setup.py requirement helper: ' + node.func.id)
-        function = functions[0]
-        parameters = {argument.arg: value_arg.value for argument, value_arg in
-                      zip(function.args.args, node.args)
-                      if isinstance(value_arg, ast.Constant) and isinstance(value_arg.value, str)}
-        files = set()
-        for call in ast.walk(function):
-            if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
-                    or call.func.id != 'open' or len(call.args) != 1):
-                continue
-            filename = call.args[0]
-            if isinstance(filename, ast.Constant) and isinstance(filename.value, str):
-                files.add(filename.value)
-            elif isinstance(filename, ast.Name) and filename.id in parameters:
-                files.add(parameters[filename.id])
-        collectors, iterators, skips, returns = set(), set(), set(), set()
-        for declaration in ast.walk(function):
-            if isinstance(declaration, ast.For) and isinstance(declaration.target, ast.Name):
-                iterator = declaration.iter
-                readlines = (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Attribute)
-                             and iterator.func.attr == 'readlines' and not iterator.args)
-                splitlines = (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Attribute)
-                              and iterator.func.attr == 'splitlines' and not iterator.args
-                              and isinstance(iterator.func.value, ast.Call)
-                              and isinstance(iterator.func.value.func, ast.Attribute)
-                              and iterator.func.value.func.attr == 'read' and not iterator.func.value.args)
-                if readlines or splitlines:
-                    iterators.add(declaration.target.id)
-                    for operation in ast.walk(declaration):
-                        if (isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute)
-                                and operation.func.attr == 'append' and isinstance(operation.func.value, ast.Name)
-                                and len(operation.args) == 1 and isinstance(operation.args[0], ast.Name)
-                                and operation.args[0].id == declaration.target.id):
-                            collectors.add(operation.func.value.id)
-            if isinstance(declaration, ast.If) and any(
-                    isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
-                    and part.func.attr == 'startswith' and len(part.args) == 1
-                    and isinstance(part.args[0], ast.Constant) and part.args[0].value == '#'
-                    for part in ast.walk(declaration.test)):
-                if any(isinstance(part, ast.Continue) for part in declaration.body):
-                    skips.update(part.id for part in ast.walk(declaration.test) if isinstance(part, ast.Name))
-                elif (isinstance(declaration.test, ast.UnaryOp) and isinstance(declaration.test.op, ast.Not)
-                      and any(isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
-                              and part.func.attr == 'append'
-                              for stmt in declaration.body for part in ast.walk(stmt))):
-                    skips.update(iterators)
-            if isinstance(declaration, ast.Return) and isinstance(declaration.value, ast.Name):
-                returns.add(declaration.value.id)
-        if (len(files) != 1 or len(iterators) != 1 or len(collectors) != 1
-                or collectors != returns or len(skips) != 1 or skips != iterators):
-            raise SourceMetadataError('Unsupported setup.py requirement helper: ' + node.func.id)
-        filename = files.pop()
-        path = (source / filename).resolve()
-        if not path.is_relative_to(source.resolve()) or not path.is_file():
-            raise SourceMetadataError('Cannot resolve setup.py requirements file: ' + filename)
-        return [line for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')]
-    def declarations(nodes, conditional=False):
-        for node in nodes:
-            if isinstance(node, ast.If):
-                try:
-                    take_body = condition(node.test)
-                    chosen, skipped = (node.body, node.orelse) if take_body else (node.orelse, node.body)
-                    for branch in skipped:
-                        for operation in ast.walk(branch):
-                            if (isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute)
-                                    and operation.func.attr == 'append' and isinstance(operation.func.value, ast.Name)):
-                                evaluated_mutations.add(id(operation))
-                    declarations(chosen, True)
-                except SourceMetadataError:
-                    pass
-                continue
-            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                    and isinstance(node.value.func, ast.Name) and node.value.func.id == 'exec'
-                    and len(node.value.args) == 2 and isinstance(node.value.args[1], ast.Name)):
-                try:
-                    text = value(node.value.args[0])
-                    namespace = variables.get(node.value.args[1].id)
-                    if not isinstance(text, str) or not isinstance(namespace, dict):
-                        continue
-                    # setup.py commonly execs a local, declared version module into a
-                    # dictionary. Read only literal assignments; never execute source.
-                    for declaration in ast.parse(text).body:
-                        targets = declaration.targets if isinstance(declaration, ast.Assign) else (
-                            [declaration.target] if isinstance(declaration, ast.AnnAssign) else [])
-                        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
-                            continue
-                        expression = declaration.value
-                        try:
-                            namespace[targets[0].id] = ast.literal_eval(expression)
-                        except (ValueError, TypeError, SyntaxError):
-                            continue
-                    evaluated_mutations.add(id(node.value))
-                except (SourceMetadataError, SyntaxError):
-                    pass
-            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                    and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == 'append'
-                    and isinstance(node.value.func.value, ast.Name) and len(node.value.args) == 1):
-                receiver = variables.get(node.value.func.value.id)
-                if conditional and isinstance(receiver, list):
-                    try:
-                        receiver.append(value(node.value.args[0]))
-                        evaluated_mutations.add(id(node.value))
-                    except SourceMetadataError:
-                        pass
-            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                module = source / node.module.replace('.', '/')
-                module = module / '__init__.py' if module.is_dir() else module.with_suffix('.py')
-                for alias in node.names:
-                    try:
-                        variables[alias.asname or alias.name] = imported_literal(module, alias.name)
-                    except (SourceMetadataError, ValueError, SyntaxError):
-                        pass
-            if isinstance(node, ast.With):
-                try:
-                    for item in node.items:
-                        if isinstance(item.optional_vars, ast.Name):
-                            variables[item.optional_vars.id] = value(item.context_expr)
-                    declarations(node.body, conditional)
-                except SourceMetadataError:
-                    pass
-            elif isinstance(node, ast.Assign):
-                try:
-                    evaluated = value(node.value)
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            variables[target.id] = evaluated
-                            evaluated_assignments.add(id(node))
-                except SourceMetadataError:
-                    pass
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                declarations(node.body, conditional)
-    declarations(tree.body)
-    def safe_mapping_changes(name, seen=()):
-        if name in seen:
-            return False
-        for operation in ast.walk(tree):
-            if isinstance(operation, ast.Assign):
-                for target in operation.targets:
-                    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == name:
-                        if not isinstance(target.slice, ast.Constant) or not isinstance(target.slice.value, str) or target.slice.value in dependency_keys:
-                            return False
-            if isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute) and isinstance(operation.func.value, ast.Name) and operation.func.value.id == name:
-                if operation.func.attr in ('get', 'items', 'keys', 'values', 'copy'):
-                    continue
-                if operation.func.attr == 'setdefault' and operation.args and isinstance(operation.args[0], ast.Constant) and isinstance(operation.args[0].value, str) and operation.args[0].value not in dependency_keys:
-                    continue
-                if operation.func.attr == 'update' and len(operation.args) == 1 and isinstance(operation.args[0], ast.Name) and safe_mapping_changes(operation.args[0].id, (*seen, name)):
-                    continue
-                return False
-        return True
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and ((isinstance(node.func, ast.Name) and node.func.id == 'setup')
-                                          or (isinstance(node.func, ast.Attribute) and node.func.attr == 'setup')):
-            for keyword in node.keywords:
-                if keyword.arg in ('install_requires', 'setup_requires', 'extras_require') or keyword.arg is None:
-                    references = {item.id for item in ast.walk(keyword.value) if isinstance(item, ast.Name)}
-                    if keyword.arg is None:
-                        for name in tuple(references):
-                            if non_dependency_mapping(name):
-                                references.remove(name)
-                    for operation in ast.walk(tree):
-                        if isinstance(operation, ast.Assign) and id(operation) not in evaluated_assignments:
-                            for target in operation.targets:
-                                if isinstance(target, ast.Name) and target.id in references:
-                                    raise SourceMetadataError('Conditional or computed setup dependency assignment: ' + target.id)
-                                if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in references:
-                                    if not isinstance(target.slice, ast.Constant) or target.slice.value in dependency_keys:
-                                        raise SourceMetadataError('Mutated setup dependency mapping: ' + target.value.id)
-                        if isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute) and isinstance(operation.func.value, ast.Name) and operation.func.value.id in references:
-                            if operation.func.attr in ('append', 'extend', 'insert', 'update', 'setdefault', 'pop', 'remove', 'clear'):
-                                if id(operation) in evaluated_mutations:
-                                    continue
-                                if (operation.func.attr == 'append' and len(operation.args) == 1
-                                        and conditional_operation(operation)):
-                                    try:
-                                        if isinstance(value(operation.args[0]), str):
-                                            continue
-                                    except SourceMetadataError:
-                                        pass
-                                if not safe_mapping_changes(operation.func.value.id):
-                                    raise SourceMetadataError('Mutated setup dependency declaration: ' + operation.func.value.id)
-                if keyword.arg in ('name', 'version', 'install_requires', 'setup_requires', 'extras_require', 'use_scm_version'):
-                    if keyword.arg in ('name', 'version') and (source / 'PKG-INFO').is_file():
-                        continue
-                    try:
-                        result[keyword.arg] = value(keyword.value)
-                    except SourceMetadataError:
-                        if keyword.arg != 'version':
-                            raise
-                        try:
-                            result[keyword.arg] = source_version(keyword.value)
-                        except SourceMetadataError:
-                            result.pop('version', None)
-                elif keyword.arg is None:
-                    result.update(value(keyword.value))
-    return result
+    """Read setuptools metadata by running the project's setup.py in a sandbox."""
+    source = Path(source)
+    if not (source / 'setup.py').is_file() and not (source / 'setup.cfg').is_file():
+        return {}
+    bwrap = shutil.which('bwrap')
+    if not bwrap:
+        raise SourceMetadataError('Install bubblewrap to read setup.py metadata')
+    machine = (environment or {}).get('platform_machine', 'x86_64')
+    command = [bwrap, '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--tmpfs', '/tmp',
+               '--dev', '/dev', '--proc', '/proc', '--bind', str(source.resolve()), '/tmp/work',
+               '--chdir', '/tmp/work', '--setenv', 'HOME', '/tmp', '--setenv', 'PYTHONDONTWRITEBYTECODE', '1',
+               sys.executable, str(SETUP_PROBE), machine,
+               (environment or {}).get('python_full_version', '')]
+    try:
+        run = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise SourceMetadataError('setup.py did not finish within 120 seconds') from exc
+    for line in run.stdout.splitlines():
+        if line.startswith(SETUP_MARK):
+            found = json.loads(line[len(SETUP_MARK):])
+            if not found.get('use_scm_version'):
+                found.pop('use_scm_version', None)
+            return {key: value for key, value in found.items() if value is not None}
+    tail = (run.stderr.strip().splitlines() or ['no output'])[-1]
+    raise SourceMetadataError('setup.py metadata failed: ' + tail)
 
 
 def _digest_file(path, length):
@@ -932,7 +497,7 @@ def source_tree(cli, spec, expanded, directory, archive_cache=None, verified_cac
     slim = None
     if build_metadata_only and guard and verified_cache is not None:
         key = hashlib.sha256()
-        key.update(('7' + guard[1] + repr((go_imports, meson_builds, libtool_builds))).encode())
+        key.update(('8' + guard[1] + repr((go_imports, meson_builds, libtool_builds))).encode())
         prep_text = re.search(r'(?ms)^%prep\b.*?(?=^%generate_buildrequires\b|^%build\b|\Z)', expanded)
         key.update((prep_text[0] if prep_text else '').encode())
         for patch_name in sorted(set(re.findall(r'(?mi)^Patch\d*\s*:\s*(\S+)', expanded))):
@@ -943,95 +508,72 @@ def source_tree(cli, spec, expanded, directory, archive_cache=None, verified_cac
     if slim is not None and slim.is_dir():
         shutil.copytree(slim, unpack, dirs_exist_ok=True)
     elif tarfile.is_tarfile(archive):
-        decoder = None
-        stream_context = tarfile.open(archive, mode='r|*' if build_metadata_only else 'r:*')
-        try:
-            with stream_context as stream:
-                def source_filter(member, target):
+        selection = None
+        if build_metadata_only:
+            basenames = {'CMakeLists.txt', 'meson.build', 'Makefile', 'Makefile.in', 'Makefile.am', 'Make.inc',
+                         'configure.ac', 'configure.in', 'VERSION', '.version', '.tarball-version',
+                         'old-configure.in', 'GUILE-VERSION', 'pyproject.toml', 'setup.py', 'setup.cfg', 'tox.ini',
+                         'PKG-INFO', 'Cargo.toml', 'Cargo.lock', 'pom.xml', 'DESCRIPTION', 'go.mod', 'go.sum',
+                         'requirements.txt', '__init__.py', '_version.py', 'version.py', '__version__.py',
+                         '__about__.py', '_about.py', 'lib.rs', 'main.rs', 'build.rs'}
+            prep_match = re.search(
+                r'(?ms)^%prep\b[^\n]*\n(.*?)(?=^%(?:build|install|check|clean|files|changelog)\b|\Z)',
+                expanded)
+            prep_inputs = set()
+            if prep_match:
+                prep_text = prep_match[1].replace('\\\n', ' ')
+                for line in prep_text.splitlines():
+                    if not re.match(r'^\s*sed\b', line):
+                        continue
                     try:
-                        return tarfile.data_filter(member, target)
-                    except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError):
-                        return None
-                if build_metadata_only:
-                    basenames = {'CMakeLists.txt', 'meson.build', 'Makefile', 'Makefile.in', 'Makefile.am', 'Make.inc',
-                                 'configure.ac', 'configure.in', 'VERSION', '.version', '.tarball-version',
-                                 'old-configure.in', 'GUILE-VERSION', 'pyproject.toml', 'setup.py', 'setup.cfg', 'tox.ini',
-                                 'PKG-INFO', 'Cargo.toml', 'Cargo.lock', 'pom.xml', 'DESCRIPTION', 'go.mod', 'go.sum',
-                                 'requirements.txt', '__init__.py', '_version.py', 'version.py', '__version__.py',
-                                 '__about__.py', '_about.py', 'lib.rs', 'main.rs', 'build.rs'}
-                    prep_match = re.search(
-                        r'(?ms)^%prep\b[^\n]*\n(.*?)(?=^%(?:build|install|check|clean|files|changelog)\b|\Z)',
-                        expanded)
-                    prep_inputs = set()
-                    if prep_match:
-                        prep_text = prep_match[1].replace('\\\n', ' ')
-                        for line in prep_text.splitlines():
-                            if not re.match(r'^\s*sed\b', line):
-                                continue
-                            try:
-                                arguments = shlex.split(line, comments=True)
-                            except ValueError:
-                                continue
-                            if not any(any(token in argument for token in
-                                           ('pyproject', 'setup.', 'Cargo.toml', 'requirements', 'tox.ini'))
-                                       for argument in arguments):
-                                continue
-                            index = 1
-                            saw_script = False
-                            while index < len(arguments):
-                                argument = arguments[index]
-                                if argument == '-e':
-                                    index += 2
-                                    saw_script = True
-                                    continue
-                                if argument in ('-i', '-r', '-E', '-n') or argument.startswith('-'):
-                                    index += 1
-                                    continue
-                                if not saw_script:
-                                    saw_script = True
-                                elif re.fullmatch(r'[A-Za-z0-9_./+-]+', argument):
-                                    prep_inputs.add(PurePosixPath(argument).as_posix())
-                                index += 1
-                    patch_paths = set()
-                    for patch_name in re.findall(r'(?mi)^Patch\d*\s*:\s*(\S+)', expanded):
-                        patch_path = spec.parent / Path(patch_name).name
-                        if patch_path.is_file():
-                            for target in re.findall(r'(?m)^(?:---|\+\+\+)\s+([^\t\n ]+)',
-                                                     patch_path.read_text(errors='replace')):
-                                if target != '/dev/null':
-                                    components = PurePosixPath(target).parts
-                                    # Unified diffs commonly carry an archive root
-                                    # plus an .old/.new marker (for example
-                                    # package-1.old/path). Source archives use the
-                                    # unmarked root, so select by the patch target's
-                                    # path below that marker.
-                                    relative = list(components)
-                                    if relative and (relative[0] in ('a', 'b') or
-                                                     relative[0].endswith(('.old', '.new'))):
-                                        relative.pop(0)
-                                    if len(relative) > 1 and relative[0].endswith(('.old', '.new')):
-                                        relative.pop(0)
-                                    patch_paths.add(PurePosixPath(*relative).as_posix())
-                                    if len(components) > 1:
-                                        patch_paths.add(PurePosixPath(*components[1:]).as_posix())
-                    for member in stream:
-                        member_parts = PurePosixPath(member.name).parts
-                        relative_name = PurePosixPath(*member_parts[1:]).as_posix() if len(member_parts) > 1 else member.name
-                        member_name = Path(member.name).name
-                        if (member_name in basenames or
-                                member_name.endswith('.pc.in') or member_name.endswith('.pom') or
-                                member_name.endswith('requirements.txt') or member_name.startswith('requirements') and member_name.endswith('.txt') or
-                                (go_imports and member_name.endswith('.go')) or
-                                relative_name in patch_paths or
-                                any(fnmatch.fnmatchcase(relative_name, item) for item in prep_inputs)):
-                            stream.extract(member, unpack, filter=source_filter)
-                else:
-                    stream.extractall(unpack, filter=source_filter)
-        except Exception:
-            if decoder is not None and decoder.poll() is None:
-                decoder.kill()
-                decoder.wait()
-            raise
+                        arguments = shlex.split(line, comments=True)
+                    except ValueError:
+                        continue
+                    if not any(any(token in argument for token in
+                                   ('pyproject', 'setup.', 'Cargo.toml', 'requirements', 'tox.ini'))
+                               for argument in arguments):
+                        continue
+                    index = 1
+                    saw_script = False
+                    while index < len(arguments):
+                        argument = arguments[index]
+                        if argument == '-e':
+                            index += 2
+                            saw_script = True
+                            continue
+                        if argument in ('-i', '-r', '-E', '-n') or argument.startswith('-'):
+                            index += 1
+                            continue
+                        if not saw_script:
+                            saw_script = True
+                        elif re.fullmatch(r'[A-Za-z0-9_./+-]+', argument):
+                            prep_inputs.add(PurePosixPath(argument).as_posix())
+                        index += 1
+            patch_paths = set()
+            for patch_name in re.findall(r'(?mi)^Patch\d*\s*:\s*(\S+)', expanded):
+                patch_path = spec.parent / Path(patch_name).name
+                if patch_path.is_file():
+                    for target in re.findall(r'(?m)^(?:---|\+\+\+)\s+([^\t\n ]+)',
+                                             patch_path.read_text(errors='replace')):
+                        if target != '/dev/null':
+                            components = PurePosixPath(target).parts
+                            relative = list(components)
+                            if relative and (relative[0] in ('a', 'b') or
+                                             relative[0].endswith(('.old', '.new'))):
+                                relative.pop(0)
+                            if len(relative) > 1 and relative[0].endswith(('.old', '.new')):
+                                relative.pop(0)
+                            patch_paths.add(PurePosixPath(*relative).as_posix())
+                            if len(components) > 1:
+                                patch_paths.add(PurePosixPath(*components[1:]).as_posix())
+            selection = {'basenames': sorted(basenames), 'prep_inputs': sorted(prep_inputs),
+                         'patch_paths': sorted(patch_paths), 'go_imports': go_imports}
+        run = subprocess.run([sys.executable, str(UNPACK_WORKER)],
+                             input=json.dumps({'archive': str(archive), 'unpack': str(unpack), 'selection': selection}),
+                             capture_output=True, text=True)
+        if run.returncode:
+            raise SourceMetadataError('Could not unpack Source0: '
+                                      + (run.stderr.strip().splitlines() or ['unpack failed'])[-1])
         if slim is not None and any(unpack.iterdir()):
             slim.parent.mkdir(parents=True, exist_ok=True)
             if slim.exists():
@@ -1901,31 +1443,35 @@ def poetry_project(poetry, environment):
             'dependencies': required, 'optional-dependencies': optional}
 
 
-def python_metadata(source, command, environment, toxenv=None, scm_version=None, tree=None):
+_PYPROJECT_LOCK = threading.Lock()
+_PYPROJECT_MODULES = {}
+
+
+def python_metadata(source, command, environment, toxenv=None, scm_version=None):
     words = shlex.split(command)
     if words and words[-1] == '>&2':
         words.pop()
-    global _pyproject_tree
-    if tree:
-        _pyproject_tree = tree
-    script = _pyproject_script('pyproject_buildrequires.py', tree)
+    script = _pyproject_script('pyproject_buildrequires.py')
     script_directory = script.parent
     if not script.is_file():
         raise SourceMetadataError('Install pyproject-rpm-macros to parse generator arguments')
-    module_spec = importlib.util.spec_from_file_location('orbscli_pyproject_buildrequires', script)
-    module = importlib.util.module_from_spec(module_spec)
-    sys.path.insert(0, str(script_directory))
-    try:
-        module_spec.loader.exec_module(module)
-    finally:
-        sys.path.pop(0)
+    with _PYPROJECT_LOCK:
+        module = _PYPROJECT_MODULES.get(script)
+        if module is None:
+            module_spec = importlib.util.spec_from_file_location('orbscli_pyproject_buildrequires', script)
+            module = importlib.util.module_from_spec(module_spec)
+            sys.path.insert(0, str(script_directory))
+            try:
+                module_spec.loader.exec_module(module)
+            finally:
+                sys.path.remove(str(script_directory))
+            _PYPROJECT_MODULES[script] = module
     arguments = words if '--output' in words else [*words, '--output', '/dev/null']
-    errors = __import__('io').StringIO()
-    try:
-        with contextlib.redirect_stderr(errors):
-            options = module.argparser().parse_args(arguments)
-    except SystemExit as exc:
-        raise SourceMetadataError(errors.getvalue().strip()) from exc
+    parser = module.argparser()
+    def refuse(message):
+        raise SourceMetadataError(message)
+    parser.error = refuse
+    options = parser.parse_args(arguments)
     if options.config_settings:
         raise SourceMetadataError('Backend config settings need declared dependency metadata: ' + str(options.config_settings))
     pkgversion = options.python3_pkgversion
@@ -1998,7 +1544,17 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
                     Requirement(line)
                     declared.append(line)
         project['dependencies'] = declared
-    if 'version' in project.get('dynamic', ()) and 'version' in setuptools_dynamic:
+    version_file = setuptools_dynamic.get('version', {}).get('file') if isinstance(setuptools_dynamic.get('version'), dict) else None
+    if 'version' in project.get('dynamic', ()) and isinstance(version_file, (str, list)):
+        version_files = [version_file] if isinstance(version_file, str) else version_file
+        texts = []
+        for item in version_files:
+            path = (source / item).resolve() if isinstance(item, str) else None
+            if path is None or not path.is_relative_to(source.resolve()) or not path.is_file():
+                raise SourceMetadataError('Invalid setuptools dynamic version file: ' + str(item))
+            texts.append(path.read_text().strip())
+        project['version'] = '\n'.join(texts).strip()
+    elif 'version' in project.get('dynamic', ()) and 'version' in setuptools_dynamic:
         attr = setuptools_dynamic['version'].get('attr')
         if not isinstance(attr, str) or not all(part.isidentifier() for part in attr.split('.')) or '.' not in attr:
             raise SourceMetadataError('Invalid setuptools dynamic version attribute')
@@ -2022,6 +1578,11 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
             raise SourceMetadataError('Cannot locate setuptools dynamic version attribute: ' + attr)
         module_tree = ast.parse(_read_python_source(candidates[0]))
         constants, values = {}, []
+        imported_modules = {}
+        for declaration in module_tree.body:
+            if isinstance(declaration, ast.ImportFrom) and declaration.module is None and declaration.level:
+                for alias in declaration.names:
+                    imported_modules[alias.asname or alias.name] = (declaration.level, alias.name)
         for declaration in module_tree.body:
             if not isinstance(declaration, ast.Assign):
                 continue
@@ -2029,7 +1590,7 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
                 literal = _safe_constant(declaration.value, constants)
                 resolved = True
             except (ValueError, TypeError, SyntaxError, KeyError, IndexError):
-                literal, resolved = None, False
+                literal, resolved = _imported_module_attribute(declaration.value, imported_modules, candidates[0])
             for target in declaration.targets:
                 if not isinstance(target, ast.Name):
                     continue
@@ -2039,9 +1600,14 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
                     constants.pop(target.id, None)
                 if target.id == attribute:
                     values.append(literal if resolved else None)
-        if len(values) != 1 or not isinstance(values[0], str):
+        functions = [item for item in module_tree.body
+                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attribute]
+        if not values and len(functions) == 1:
+            pass
+        elif len(values) != 1 or not isinstance(values[0], str):
             raise SourceMetadataError('Setuptools dynamic version is not a unique string literal: ' + attr)
-        project['version'] = values[0]
+        else:
+            project['version'] = values[0]
     metadata_path = source / 'PKG-INFO'
     metadata_message = (email.parser.Parser().parsestr(metadata_path.read_text())
                        if metadata_path.is_file() else None)
@@ -2053,9 +1619,19 @@ def python_metadata(source, command, environment, toxenv=None, scm_version=None,
                                     and 'optional-dependencies' not in project
                                     and not (project and set(project.get('dynamic', ()))
                                              & {'dependencies', 'optional-dependencies'}))
-    setup = (setup_metadata(source, environment)
-             if (not project or set(project.get('dynamic', ())) & {'dependencies', 'optional-dependencies'})
-             and not resolved_source_metadata else {})
+    backend = (data.get('build-system') or {}).get('build-backend', 'setuptools.build_meta:__legacy__')
+    wants_setup = (
+        (source / 'setup.py').is_file()
+        and not resolved_source_metadata
+        and (
+            (
+                backend.startswith('setuptools.')
+                and (not project or set(project.get('dynamic', ())) & {'dependencies', 'optional-dependencies'})
+            )
+            or not project.get('name')
+        )
+    )
+    setup = setup_metadata(source, environment) if wants_setup else {}
     build = data.get('build-system')
     if build is None:
         # This is the PEP 517 legacy setuptools mode used by the RPM generator.
@@ -2502,7 +2078,7 @@ def evaluate(cli, spec, arch, expanded, binaries, python_version=None, archive_c
         return requirements
     with tempfile.TemporaryDirectory(prefix='orbscli-source-metadata-') as temporary:
         source = source_tree(cli, spec, expanded, Path(temporary), archive_cache, verified_cache,
-                             go_imports=bool(go), build_metadata_only=True)
+                             go_imports=bool(go), build_metadata_only=not python)
         if go:
             executable = shutil.which('golist')
             if not executable:
@@ -2588,8 +2164,12 @@ def evaluate(cli, spec, arch, expanded, binaries, python_version=None, archive_c
             variant_words = shlex.split(generator_directories[-1], comments=True)
             if len(variant_words) == 1:
                 generator_variant = Path(variant_words[0]).name
-        requirements, project = python_metadata(python_source, python[1], environment, toxenv[1] if toxenv else None,
-                                                scm[1] if scm else None, spec.parent.parent)
+        _OVERRIDES.rules = dependency_overrides(expanded)
+        try:
+            requirements, project = python_metadata(python_source, python[1], environment, toxenv[1] if toxenv else None,
+                                                    scm[1] if scm else None)
+        finally:
+            _OVERRIDES.rules = None
         environment = project['environment']
         prefix = 'python' + project['pkgversion'] + '-'
         if project['version'] is None:
@@ -2634,3 +2214,39 @@ def evaluate(cli, spec, arch, expanded, binaries, python_version=None, archive_c
                     for dependency in project['extras'].get(extra, ()):
                         binary['requires'].extend(python_requirement(dependency, environment, (extra,), project['pkgversion']))
         return requirements
+
+
+def _imported_module_attribute(node, imported_modules, origin):
+    if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)):
+        return None, False
+    target = imported_modules.get(node.value.id)
+    if target is None:
+        return None, False
+    level, module = target
+    base = origin.parent
+    for _ in range(level - 1):
+        base = base.parent
+    path = base / (module + '.py')
+    if not path.is_file():
+        return None, False
+    constants, found = {}, []
+    for declaration in ast.parse(_read_python_source(path)).body:
+        if not isinstance(declaration, ast.Assign):
+            continue
+        try:
+            literal = _safe_constant(declaration.value, constants)
+            resolved = True
+        except (ValueError, TypeError, SyntaxError, KeyError, IndexError):
+            literal, resolved = None, False
+        for target_node in declaration.targets:
+            if not isinstance(target_node, ast.Name):
+                continue
+            if resolved:
+                constants[target_node.id] = literal
+            else:
+                constants.pop(target_node.id, None)
+            if target_node.id == node.attr:
+                found.append(literal if resolved else None)
+    if len(found) == 1 and isinstance(found[0], str):
+        return found[0], True
+    return None, False

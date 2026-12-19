@@ -6,19 +6,45 @@ import planner as P
 
 class StemMatch(unittest.TestCase):
     def test_soundtouch_devel_matches_pkgconfig_name(self):
-        self.assertTrue(P._stem_match("soundtouch-devel", "soundtouch"))
+        self.assertTrue(P._stem_match(P._stems("soundtouch-devel"), P._norm("soundtouch")))
 
     def test_libunibreak_devel_matches_pkgconfig_name(self):
-        self.assertTrue(P._stem_match("libunibreak-devel", "libunibreak"))
+        self.assertTrue(P._stem_match(P._stems("libunibreak-devel"), P._norm("libunibreak")))
 
     def test_flac_devel_matches_pkgconfig_name(self):
-        self.assertTrue(P._stem_match("flac-devel", "flac"))
+        self.assertTrue(P._stem_match(P._stems("flac-devel"), P._norm("flac")))
 
     def test_unrelated_devel_does_not_match(self):
-        self.assertFalse(P._stem_match("zlib-devel", "soundtouch"))
+        self.assertFalse(P._stem_match(P._stems("zlib-devel"), P._norm("soundtouch")))
 
     def test_seatd_devel_matches_libseat(self):
-        self.assertTrue(P._stem_match("seatd-devel", "libseat"))
+        self.assertTrue(P._stem_match(P._stems("seatd-devel"), P._norm("libseat")))
+
+
+class _BinSpec:
+    def __init__(self, name, provides, files):
+        self.name = name
+        self.error = None
+        self.flags = []
+        self.binaries = [{
+            "name": name,
+            "evr": ("0", "1", "1"),
+            "provides": provides,
+            "files": files,
+        }]
+
+
+class ModuleGlobs(unittest.TestCase):
+    def test_prefix_glob_does_not_take_a_module_another_spec_ships(self):
+        base = _BinSpec("qt6-qtbase", [("pkgconfig(Qt6Core)", "=", "6.11.2")], [
+            "glob:pkgconfig(Qt6*)@qt6-qtbase-devel",
+            "glob:cmake(Qt6*)@qt6-qtbase-devel",
+        ])
+        tools = _BinSpec("qt6-qttools", [], ["cmake(Qt6Linguist)"])
+        resolver = P.Resolver({"qt6-qtbase": base, "qt6-qttools": tools}, {}, ["x86_64"])
+        self.assertEqual(resolver.spec_providers("pkgconfig(Qt6Linguist)", None, None), {"qt6-qttools"})
+        self.assertEqual(resolver.spec_providers("cmake(Qt6Core)", None, None), {"qt6-qtbase"})
+        self.assertEqual(resolver.spec_providers("pkgconfig(Qt6Core)", None, None), {"qt6-qtbase"})
 
 
 class FilesProvides(unittest.TestCase):

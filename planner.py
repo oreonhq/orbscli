@@ -20,6 +20,7 @@ import pickle
 import re
 import sys
 import shlex
+import types
 import subprocess
 import tempfile
 import threading
@@ -38,8 +39,10 @@ except ImportError:
 
 try:
     from . import cabal as _cabal
+    from . import specengine as _engine
 except ImportError:
     import cabal as _cabal
+    import specengine as _engine
 
 BOOT = "#boot"
 ARCH_SENSITIVE = re.compile(
@@ -50,6 +53,10 @@ ARCH_SENSITIVE = re.compile(
 
 class PlanError(RuntimeError):
     pass
+
+
+class HardStop(RuntimeError):
+    """A spec or a build history the planner cannot classify. Never caught, never guessed past."""
 
 
 def evr_tuple(text):
@@ -272,6 +279,8 @@ class Repo:
     def __init__(self):
         self.provides = {}
         self.requires = {}
+        self.requires_evr = {}
+        self.evrs = {}
         self.sources = {}
         self.binaries = {}
         self.obsoletes = {}
@@ -345,7 +354,7 @@ def parse_primary(stream):
         evr = (version.get("epoch") or "0", version.get("ver"), version.get("rel"))
         name = keep(name)
         stamp = element.find(tag("c", "time"))
-        built = int(stamp.get("build") or 0) if stamp is not None else 0
+        built = int(stamp.get("file") or 0) if stamp is not None else 0
         fmt = element.find(tag("c", "format"))
         source = None
         if fmt is not None:
@@ -372,15 +381,17 @@ def parse_primary(stream):
             if needs is not None:
                 for entry in needs.findall(tag("r", "entry")):
                     wanted = entry.get("name")
-                    if not wanted or wanted.startswith("("):
+                    if not wanted:
                         continue
                     flag = _FLAGS.get(entry.get("flags") or "")
                     have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
                     repo.requires.setdefault(name, []).append((keep(wanted), flag, have))
+                    repo.requires_evr.setdefault((name, evr), []).append((keep(wanted), flag, have))
             for path in fmt.findall(tag("c", "file")):
                 if path.text:
                     repo.provides.setdefault(keep(path.text), []).append((None, None, name))
         repo.provides.setdefault(name, []).append(("=", evr, name))
+        repo.evrs.setdefault(name, set()).add(evr)
         repo.binaries[name] = source or name
         if re.fullmatch(r"python3(?:\.\d+)?", name):
             repo.python[name.removeprefix("python")] = evr[1]
@@ -402,14 +413,15 @@ def load_repo(url, cache_dir, force=False):
     checksum = primary.find("m:checksum", _NS).text
     cache = Path(cache_dir) / "repo"
     cache.mkdir(parents=True, exist_ok=True)
-    stored = cache / ("r3-" + hashlib.sha256(url.encode()).hexdigest()[:16] + "-" + checksum[:32] + ".pickle")
+    urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
+    stored = cache / ("r7-" + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
                 return pickle.load(handle)
         except Exception:
             stored.unlink(missing_ok=True)
-    for old in cache.glob(hashlib.sha256(url.encode()).hexdigest()[:16] + "-*.pickle"):
+    for old in cache.glob("*-" + urlhash + "-*.pickle"):
         old.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="orbscli-primary-") as folder:
         stream, process = _open_primary(_fetch(base + "/" + href, 600), href, folder)
@@ -498,7 +510,7 @@ def install_closure(repo, names, depths=None):
     while queue:
         name = queue.popleft()
         for wanted, op, want in repo.requires.get(name, ()):
-            if wanted.startswith("rpmlib("):
+            if wanted.startswith(("rpmlib(", "(")):
                 continue
             picked = _pick_owner(repo, wanted, op, want, seen)
             if picked and picked not in seen:
@@ -522,6 +534,10 @@ def merge_repos(repos):
             continue
         for key, entries in repo.requires.items():
             merged.requires.setdefault(key, []).extend(entries)
+        for key, entries in getattr(repo, "requires_evr", {}).items():
+            merged.requires_evr.setdefault(key, []).extend(entries)
+        for key, values in getattr(repo, "evrs", {}).items():
+            merged.evrs.setdefault(key, set()).update(values)
         for key, values in repo.sources.items():
             merged.sources.setdefault(key, set()).update(values)
         merged.binaries.update(repo.binaries)
@@ -666,6 +682,18 @@ def files_provides(expanded, source, arch):
     return found
 
 
+def packaged_binaries(expanded, source):
+    """Binaries whose %files section lists files itself. rpm builds no package for an empty one, and a
+    section that only names a generated file list cannot be checked before the build."""
+    found = set()
+    for section in _RE_SECTION.finditer(expanded):
+        lines = [raw.strip() for raw in section[2].splitlines()]
+        listed = [line for line in lines if line and not line.startswith(("#", "%exclude", "%defattr"))]
+        if listed:
+            found.add(binary_name(section[1], source))
+    return found
+
+
 def brace_expand(path):
     match = re.search(r"\{([^{}%]*,[^{}%]*)\}", path)
     if not match:
@@ -687,9 +715,6 @@ def _file_provides(found, name, path, wide):
             pc = re.search(r"/pkgconfig/([^/*?\[\]]+)\.pc$", path)
             if pc:
                 found[name].add("pkgconfig(%s)" % pc[1])
-            pc_prefix = re.search(r"/pkgconfig/([A-Za-z0-9_.+-]+)\*\.pc$", path)
-            if pc_prefix:
-                found[name].add("pkgconfig(%s)" % pc_prefix[1])
             cmake_glob = re.search(r"/cmake/([A-Za-z0-9_+.-]+)\*/?$", path)
             if cmake_glob:
                 found[name].add("glob:cmake(%s*)@%s" % (cmake_glob[1], name))
@@ -805,6 +830,7 @@ class Tooling:
         self._lua_cache = {}
         self._lua_lock = threading.Lock()
         self.tmp = tempfile.gettempdir()
+        self.engine = _engine.Engine(_engine.default_workers())
 
     def lua_fixed(self, path):
         """Rewrite a macro file copy so lua requires resolve from the lua dir."""
@@ -828,8 +854,10 @@ class Tooling:
                         module = self.lua_dir / (name.replace(".", "/") + ".lua")
                         if not module.is_file():
                             continue
+                        loader = ('(package.loaded["%s"] or (function() package.loaded["%s"] = dofile("%s") '
+                                  'return package.loaded["%s"] end)())' % (name, name, module, name))
                         rewritten = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
-                                           self.cli._lua_load(name, module).replace("\\", "\\\\"), rewritten)
+                                           lambda _m, loader=loader: loader, rewritten)
                     if rewritten != text:
                         out = self.lua_dir / "macros"
                         out.mkdir(parents=True, exist_ok=True)
@@ -841,8 +869,8 @@ class Tooling:
             self._lua_cache[path] = result
             return result
 
-    def command(self, arch, spec, extra=()):
-        command = ["rpmspec", *self.cli._rpmspec_distro_args(), *self.cli._rpmspec_target_args(arch),
+    def arguments(self, arch, spec, extra=()):
+        command = [*self.cli._rpmspec_distro_args(), *self.cli._rpmspec_target_args(arch),
                    "--define", "dist .or11", "--define", "_tmppath " + self.tmp,
                    "--define", "_sourcedir " + str(Path(spec).parent),
                    "--define", "oreon_bootstrap %{nil}",
@@ -856,31 +884,43 @@ class Tooling:
                     if path not in seen:
                         seen.add(path)
                         command += ["--load", self.lua_fixed(path)]
-        # --target and --load can revive host distro macros; keep Oreon evaluation
+        try:
+            wants_extras = "%pyproject_extras_subpkg" in Path(spec).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            wants_extras = False
+        if wants_extras:
+            seen = set(self.loads)
+            for path in self.macro_index.get("pyproject-rpm-macros", ()):
+                fixed = self.lua_fixed(path)
+                if fixed not in command:
+                    command += ["--load", fixed]
         command += ["--undefine", "fedora", "--undefine", "eln", "--undefine", "rhel",
                     "--define", "oreon 11"]
         return command
 
-    def run(self, arch, spec, args, extra=()):
-        result = subprocess.run([*self.command(arch, spec, extra), *args, str(spec)],
-                                capture_output=True, text=True, timeout=180,
-                                cwd=str(self.lua_dir) if self.lua_dir else None)
-        if result.returncode:
-            lines = [line for line in result.stderr.splitlines() if line.strip()]
-            raise PlanError((lines[-1] if lines else "rpmspec failed")[:300])
-        return result.stdout
+    def query(self, arch, spec, kind, fmt=None, extra=()):
+        target, ops = _engine.operations(self.arguments(arch, spec, extra))
+        try:
+            return self.engine.query(target, ops, spec, kind, fmt)
+        except _engine.EngineError as exc:
+            raise PlanError(str(exc)) from exc
 
     def expanded(self, arch, spec, extra=()):
-        return self.run(arch, spec, ["-P"], extra)
+        return self.query(arch, spec, "expand", extra=extra)
 
 
 _FMT = ("%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\x1f[%{PROVIDENAME} %{PROVIDEFLAGS:depflags} "
         "%{PROVIDEVERSION}\x1d]\x1f[%{REQUIRENAME}\x1c%{REQUIREFLAGS:depflags}\x1c%{REQUIREVERSION}\x1d]\x1e")
 
 
+_BOOTSTRAP_DECLARATION = re.compile(
+    r"(?m)^(?:%bcond(?:_with|_without)?\s+bootstrap\b.*|%oreon_bootstrap\s*|%\{!\?oreon_bootstrap:.*\})$")
+_BOOTSTRAP_USE = re.compile(r"(?<!%%\{\?)(?<!%%\{!\?)(?:with|without)_bootstrap\b|\b(?:with|without) bootstrap\b")
+
+
 def spec_flags(raw):
     flags = []
-    if re.search(r"(?m)^%bcond(?:_with|_without)?\s+bootstrap\b|%\{(?:with|without) bootstrap\}", raw):
+    if _BOOTSTRAP_USE.search(_BOOTSTRAP_DECLARATION.sub("", raw)):
         flags.append("bootstrap")
     if re.search(r"(?m)^%bcond(?:_with|_without)?\s+check\b|%\{(?:with|without) check\}", raw):
         flags.append("check")
@@ -906,7 +946,7 @@ _HEAD_FMT = ("%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{NAME}\t[%{EXCLUSIVEARCH} ]\
 
 
 def read_head(tool, path, arch="x86_64"):
-    out = tool.run(arch, path, ["-q", "--srpm", "--qf", _HEAD_FMT])
+    out = tool.query(arch, path, "srpm", _HEAD_FMT)
     head, _, tail = out.partition("\x1f")
     fields = head.split("\t")
     if len(fields) != 6:
@@ -975,7 +1015,7 @@ def read_spec(tool, name, arches, head=None, light=None):
                 spec.brs[arch] = spec.brs[wide[0]]
                 continue
             spec.brs[arch] = head[4] if arch == "x86_64" else read_head(tool, path, arch)[4]
-            for record in tool.run(arch, path, ["-q", "--qf", _FMT]).split("\x1e"):
+            for record in tool.query(arch, path, "binaries", _FMT).split("\x1e"):
                 if not record.strip():
                     continue
                 entry_head, _, rest = record.partition("\x1f")
@@ -1061,12 +1101,15 @@ def _norm(value):
     return re.sub(r"[^a-z0-9]+", "", value.lower())
 
 
-def _stem_match(base, inner):
+def _stems(base):
     trimmed = re.sub(r"^(qt\d)-qt", r"\1", re.sub(r"-(devel|libs|static)$", "", base or ""))
-    target = _norm(inner)
     stems = {_norm(trimmed), _norm(trimmed.removeprefix("lib"))}
     stems.update(stem[:-1] for stem in list(stems) if len(stem) >= 4 and stem.endswith("d"))
-    return any(len(stem) >= 3 and (stem in target or target in stem) for stem in stems)
+    return tuple(stem for stem in stems if len(stem) >= 3)
+
+
+def _stem_match(stems, target):
+    return any(stem in target or target in stem for stem in stems)
 
 
 class Resolver:
@@ -1074,6 +1117,8 @@ class Resolver:
         self.specs = specs
         self.repos = repos
         self.arches = arches
+        self._unserved_lock = threading.Lock()
+        self.glob_stems = {}
         self.table = defaultdict(list)
         self.rust = defaultdict(list)
         self.binary_owner = {}
@@ -1084,6 +1129,9 @@ class Resolver:
         self.globs = defaultdict(list)
         self.chain = set()
         self._runtime_memo = {}
+        self._closure_memo = {}
+        self._closure_chain = None
+        self.file_gap_cache = {}
         for spec in specs.values():
             if spec.error:
                 continue
@@ -1094,6 +1142,8 @@ class Resolver:
         if key.startswith("glob:"):
             body, _, base = key[5:].partition("@")
             self.globs[source].append((body, base, op or None, evr))
+            if base not in self.glob_stems:
+                self.glob_stems[base] = _stems(base)
             return
         entry = (source, op or None, evr)
         if entry not in self.table[key]:
@@ -1244,17 +1294,31 @@ class Resolver:
                     found.add(source)
             inner = name[name.index("(") + 1:-1]
             kind = name[:name.index("(") + 1]
+            other = "pkgconfig(" if kind == "cmake(" else "cmake("
+            target = _norm(inner)
+            claimed = set()
+            for prefix in (kind, other):
+                for module_key in (prefix + inner + ")", prefix + inner.lower() + ")"):
+                    for source, _have_op, _have in self.table.get(module_key, ()):
+                        claimed.add(source)
             for source, patterns in self.globs.items():
+                if claimed and source not in claimed:
+                    continue
                 for pattern, base, have_op, have in patterns:
                     wild = pattern[len(kind):-1]
                     if not wild or not pattern.startswith(kind):
                         continue
                     if not fnmatch.fnmatchcase(inner.lower(), wild.lower()) and not fnmatch.fnmatchcase(inner, wild):
                         continue
-                    if wild == "*" and not _stem_match(base, inner):
+                    if wild == "*" and not _stem_match(self.glob_stems[base], target):
                         continue
                     if provide_holds((have_op, have), op, want):
                         found.add(source)
+            if not found:
+                for module_key in (other + inner + ")", other + inner.lower() + ")"):
+                    for source, have_op, have in self.table.get(module_key, ()):
+                        if provide_holds((have_op, have), op, want):
+                            found.add(source)
         so_need = re.fullmatch(r"(lib[A-Za-z0-9_+.-]+)\.so\.\d+\(\)(?:\(64bit\))?", name)
         if so_need and not found:
             want_lib = so_need[1]
@@ -1291,14 +1355,139 @@ class Resolver:
         mine = owners & self.chain
         if self.served(repo, name, op, want) and not (mine and self.base_only(repo, name, op, want)):
             gaps, missing, gap_reqs = self.repo_br_gaps(name, op, want, arch)
+            if missing and owners:
+                return Resolution(False, gaps | owners, set(), gap_reqs)
             if gaps or missing:
                 return Resolution(False, gaps, set(missing), gap_reqs)
+            pending = self._unreleased_spec(name)
+            if pending:
+                return Resolution(False, pending, set())
+            later, later_reqs, lost = set(), {}, set()
+            if mine:
+                later, later_reqs, lost = self.spec_runtime_closure(mine, arch, name)
+            for entry in repo_entries(repo, name, op, want):
+                bname = entry[2] if len(entry) > 2 and entry[2] else None
+                source = self.binary_owner.get(bname) if bname else None
+                if source and source in self.chain:
+                    more, more_reqs, more_lost = self.spec_runtime_closure({source}, arch, bname)
+                    later = later | more
+                    lost = lost | more_lost
+                    for dep, found in more_reqs.items():
+                        later_reqs.setdefault(dep, set()).update(found)
+            if later or lost:
+                return Resolution(False, later, set(lost), later_reqs)
             return Resolution()
         if mine:
             return Resolution(False, mine | self.spec_runtime(mine, arch, name), set())
         if owners:
             return Resolution(False, owners, set())
         return Resolution(False, set(), {text.strip()})
+
+    def _published_anywhere(self, source):
+        """True when any build of this source spec is in the repos.
+
+        A published build carries the files its spec ships, so file requires
+        owned by it resolve at depsolve time even when the spec itself is
+        queued for a newer build. Only a source that has never built anywhere
+        leaves its file requires missing.
+        """
+        key = source
+        cached = self.base_check.get(key)
+        if cached is None:
+            spec = self.specs.get(source)
+            rpm_name = (getattr(spec, "rpm_name", None) or source) if spec is not None else source
+            cached = any(self.repos[a].sources.get(rpm_name) or self.repos[a].sources.get(source)
+                         for a in self.repos)
+            self.base_check[key] = cached
+        return cached
+
+    def _source_bins(self, repo):
+        index = getattr(repo, "_source_bins", None)
+        if index is None:
+            index = defaultdict(set)
+            for binary, source in repo.binaries.items():
+                index[source].add(binary)
+            repo._source_bins = index
+        return index
+
+    def file_gaps(self, repo, arch, binary, trail):
+        """Unserved file requires reachable from a published binary.
+
+        The depsolve of a later buildroot pulls the requires of every package
+        it installs, and a file require whose owner has never built anywhere
+        cannot be satisfied by any repo. Walk the requires of the published
+        binaries (repo metadata carries them in full, including file paths)
+        and report the file requires owned by specs that have never built.
+        """
+        key = (arch, binary)
+        cached = self.file_gap_cache.get(key)
+        if cached is not None:
+            return cached
+        self.file_gap_cache[key] = {}
+        found = {}
+        inner = trail | {binary}
+        for wanted, rop, rwant in repo.requires.get(binary, ()):
+            if not wanted or wanted.startswith(("rpmlib(", "%", "(")):
+                continue
+            if wanted.startswith("/"):
+                owners = self.spec_providers(wanted, None, None)
+                open_owners = {o for o in owners if not self._published_anywhere(o)}
+                if open_owners:
+                    found.setdefault(wanted, set()).update(open_owners)
+                continue
+            entries = repo_entries(repo, wanted, rop, rwant)
+            if not entries:
+                continue
+            for pentry in entries:
+                pbin = pentry[2] if len(pentry) > 2 and pentry[2] else None
+                if not pbin or pbin == binary or pbin in inner:
+                    continue
+                for req, rowners in self.file_gaps(repo, arch, pbin, inner).items():
+                    found.setdefault(req, set()).update(rowners)
+        self.file_gap_cache[key] = found
+        return found
+
+    def newest_abi(self, repo):
+        if hasattr(repo, "_newest_abi"):
+            return repo._newest_abi
+        with self._unserved_lock:
+            if not hasattr(repo, "_newest_abi"):
+                abis = [entry[1] for entry in repo.provides.get("python(abi)", ()) if entry[1]]
+                repo._newest_abi = (max(abis, key=lambda evr: tuple(int(part) for part in re.findall(r"\d+", evr[1])))[1]
+                                    if abis else None)
+            return repo._newest_abi
+
+    def unserved_index(self, repo):
+        with self._unserved_lock:
+            index = getattr(repo, "_unserved", None)
+            if index is None:
+                index = {}
+                provides = repo.provides
+                for binary, requires in repo.requires.items():
+                    found = []
+                    for wanted, rop, rwant in requires:
+                        if not wanted or wanted.startswith(("rpmlib(", "/", "(")):
+                            continue
+                        keys = provide_keys(wanted)
+                        if not rop:
+                            if any(len(e) <= 2 or e[2] == binary for e in provides.get(wanted, ())):
+                                continue
+                            if any((e[2] if len(e) > 2 and e[2] else wanted) != binary
+                                   for key in keys for e in provides.get(key, ())):
+                                continue
+                        else:
+                            if any((len(e) <= 2 or e[2] == binary) and provide_holds(e, rop, rwant)
+                                   for e in provides.get(wanted, ())):
+                                continue
+                            if any((e[2] if len(e) > 2 and e[2] else wanted) != binary
+                                   for key in keys for e in provides.get(key, ())
+                                   if provide_holds(e, rop, rwant)):
+                                continue
+                        found.append((wanted, rop, rwant))
+                    if found:
+                        index[binary] = found
+                repo._unserved = index
+            return index
 
     def repo_br_gaps(self, name, op, want, arch):
         repo = self.repos[arch]
@@ -1315,48 +1504,183 @@ class Resolver:
         def provided_at_all(wanted):
             return bool(repo_entries(repo, wanted, None, None))
 
-        def note(wanted, rop, rwant):
+        def hard_note(wanted, rop, rwant, label=None, into=None):
+            """A hole dnf cannot fill at all, whatever versions it picks."""
+            owners_t, missing_t, gaps_t = into if into is not None else (owners, missing, gap_reqs)
+            if provided_at_all(wanted):
+                return True
+            found = self.spec_providers(wanted, rop, rwant)
+            if found:
+                owners_t.update(found)
+                for source in found:
+                    gaps_t.setdefault(source, set()).add(label or require_text(wanted, rop, rwant))
+                return False
+            if rop and rwant is not None and rwant[1]:
+                missing_t.add("%s %s %s" % (wanted, rop, rwant[1]))
+            else:
+                missing_t.add(wanted)
+            return False
+
+        def note(wanted, rop, rwant, label=None, into=None):
+            owners_t, missing_t, gaps_t = into if into is not None else (owners, missing, gap_reqs)
             if self.served(repo, wanted, rop, rwant):
                 return True
             if provided_at_all(wanted):
                 return True
             found = self.spec_providers(wanted, rop, rwant)
             if found:
-                owners.update(found)
-                text = require_text(wanted, rop, rwant)
+                owners_t.update(found)
                 for source in found:
-                    gap_reqs.setdefault(source, set()).add(text)
+                    gaps_t.setdefault(source, set()).add(label or require_text(wanted, rop, rwant))
                 return False
             if rop and rwant is not None and rwant[1]:
-                missing.add("%s %s %s" % (wanted, rop, rwant[1]))
+                missing_t.add("%s %s %s" % (wanted, rop, rwant[1]))
             else:
-                missing.add(wanted)
+                missing_t.add(wanted)
             return False
 
         def provider_bins(wanted, rop, rwant):
             found = []
-            seen = set()
+            seen_bins = set()
             for pe in repo_entries(repo, wanted, rop, rwant):
                 pbin = pe[2] if len(pe) > 2 and pe[2] else wanted
-                if pbin not in seen:
-                    seen.add(pbin)
+                if pbin not in seen_bins:
+                    seen_bins.add(pbin)
                     found.append(pbin)
             return found
 
-        def unserved_requires(binary):
-            found = []
-            for wanted, rop, rwant in repo.requires.get(binary, ()):
-                if not wanted or wanted.startswith(("rpmlib(", "/")):
-                    continue
-                if any((len(entry) <= 2 or entry[2] == binary) and provide_holds(entry, rop, rwant)
-                       for entry in repo.provides.get(wanted, ())):
-                    continue
-                others = [pbin for pbin in provider_bins(wanted, rop, rwant) if pbin != binary]
-                if others:
-                    continue
-                found.append((wanted, rop, rwant))
-            return found
+        memo = getattr(repo, "_br_gap_walk", None)
+        if memo is None:
+            memo = {}
+            repo._br_gap_walk = memo
 
+        def atom_sat(name, op, want):
+            if not name or name.startswith("%"):
+                return True
+            return (bool(repo_entries(repo, name, op, want))
+                    or bool(self.spec_providers(name, op, want)))
+
+        def rich_sat(node):
+            """Whether an install transaction can satisfy this rich expression."""
+            kind = node[0]
+            if kind == "atom":
+                name, op, want = split_atom(node[1])
+                return atom_sat(name, op, want)
+            _, items, ops = node
+            parts = [_flatten(item) if item else ("atom", "") for item in items]
+            if not ops:
+                return all(rich_sat(part) for part in parts)
+            if "or" in ops:
+                return any(rich_sat(part) for part in parts)
+            return all(rich_sat(part) for part in parts)
+
+        def atom_present(name, op, want, have):
+            if not name or name.startswith("%"):
+                return True
+            return any(binary in have for binary in provider_bins(name, op, want))
+
+        def rich_present(node, have):
+            """Whether an expression holds for the packages already in the install set."""
+            kind = node[0]
+            if kind == "atom":
+                name, op, want = split_atom(node[1])
+                return atom_present(name, op, want, have)
+            _, items, ops = node
+            parts = [_flatten(item) if item else ("atom", "") for item in items]
+            if "or" in ops:
+                return any(rich_present(part, have) for part in parts)
+            return all(rich_present(part, have) for part in parts)
+
+        def rich_needed(node, top, have):
+            """The atoms an install transaction has to satisfy for a rich dep."""
+            kind = node[0]
+            if kind == "atom":
+                return [node[1]]
+            _, items, ops = node
+            parts = [_flatten(item) if item else ("atom", "") for item in items]
+            if "if" in ops or "unless" in ops:
+                word = "if" if "if" in ops else "unless"
+                index = ops.index(word)
+                tail = ops[index + 1:]
+                held = rich_present(parts[index + 1], have) if len(parts) > index + 1 else True
+                if word == "unless":
+                    held = not held
+                if "else" in tail:
+                    branch = parts[:index + 1] if held else parts[index + 2 + tail.index("else") - 1:]
+                    if not held:
+                        branch = parts[index + 2 + tail.index("else"):]
+                    if not held and not branch:
+                        return []
+                elif held:
+                    branch = parts[:index + 1]
+                else:
+                    return []
+                out = []
+                for part in branch:
+                    got = rich_needed(part, False, have)
+                    if got is None:
+                        return [top]
+                    out.extend(got)
+                return out
+            if "or" in ops:
+                for part in parts:
+                    if rich_sat(part):
+                        got = rich_needed(part, False, have)
+                        if got is None:
+                            return [top]
+                        return got
+                return [top]
+            out = []
+            for part in parts:
+                got = rich_needed(part, False, have)
+                if got is None:
+                    return [top]
+                out.extend(got)
+            return out
+
+        def walk(binary):
+            state = memo.get(binary)
+            if state is not None:
+                if state is not True:
+                    owners.update(state[0])
+                    missing.update(state[1])
+                    for source, texts in state[2].items():
+                        gap_reqs.setdefault(source, set()).update(texts)
+                return
+            owners_b, missing_b, gaps_b = set(), set(), {}
+            visited = set()
+            queue = [binary]
+            while queue:
+                current = queue.pop()
+                if current in visited:
+                    continue
+                visited.add(current)
+                for wanted, rop, rwant in repo.requires.get(current, ()):
+                    if not wanted or wanted.startswith(("rpmlib(", "/")):
+                        continue
+                    if wanted.startswith("("):
+                        atoms = rich_needed(parse_rich(wanted), wanted, visited)
+                    else:
+                        atoms = [wanted]
+                    for atom_text in atoms:
+                        atom_name, atom_op, atom_want = split_atom(atom_text)
+                        if wanted.startswith("(") and not atom_op:
+                            atom_op, atom_want = None, None
+                        if not atom_name or atom_name.startswith("%"):
+                            continue
+                        if not hard_note(atom_name, atom_op, atom_want, into=(owners_b, missing_b, gaps_b)):
+                            continue
+                        queue.extend(provider_bins(atom_name, atom_op, atom_want))
+            if not owners_b and not missing_b and not gaps_b:
+                memo[binary] = True
+                return
+            memo[binary] = (owners_b, missing_b, gaps_b)
+            owners.update(owners_b)
+            missing.update(missing_b)
+            for source, texts in gaps_b.items():
+                gap_reqs.setdefault(source, set()).update(texts)
+
+        roots = {entry[2] if len(entry) > 2 and entry[2] else name for entry in entries}
         for entry in entries:
             binary = entry[2] if len(entry) > 2 and entry[2] else name
             for wanted, rop, rwant in repo.requires.get(binary, ()):
@@ -1366,25 +1690,31 @@ class Resolver:
                 if key in seen:
                     continue
                 seen.add(key)
-                if not note(wanted, rop, rwant):
-                    continue
-                providers = []
-                seen_bins = set()
-                for pe in (e for e in repo_entries(repo, wanted, rop, rwant)):
-                    pbin = pe[2] if len(pe) > 2 and pe[2] else wanted
-                    if pbin in seen_bins:
+                if wanted.startswith("("):
+                    atoms = rich_needed(parse_rich(wanted), wanted, roots)
+                else:
+                    atoms = [wanted]
+                for atom_text in atoms:
+                    atom_name, atom_op, atom_want = split_atom(atom_text)
+                    if not wanted.startswith("("):
+                        atom_name, atom_op, atom_want = wanted, rop, rwant
+                    if not atom_name or atom_name.startswith("%"):
                         continue
-                    seen_bins.add(pbin)
-                    providers.append(pbin)
-                if providers and any(not unserved_requires(pbin) for pbin in providers):
-                    continue
-                for pbin in providers:
-                    for w2, op2, want2 in unserved_requires(pbin):
-                        key2 = (w2, op2, want2)
-                        if key2 in seen:
-                            continue
-                        seen.add(key2)
-                        note(w2, op2, want2)
+                    if not note(atom_name, atom_op, atom_want):
+                        continue
+                    for pbin in provider_bins(atom_name, atom_op, atom_want):
+                        walk(pbin)
+        walked = set()
+        queue = [entry[2] if len(entry) > 2 and entry[2] else name for entry in entries]
+        while queue:
+            binary = queue.pop()
+            if binary in walked:
+                continue
+            walked.add(binary)
+            for req, found in self.file_gaps(repo, arch, binary, frozenset({name})).items():
+                owners.update(found)
+                for owner in found:
+                    gap_reqs.setdefault(owner, set()).add(req)
         return owners, missing, gap_reqs
 
     def base_only(self, repo, name, op, want):
@@ -1403,14 +1733,52 @@ class Resolver:
         entries = repo_entries(repo, name, op, want)
         return bool(entries) and all(len(entry) > 2 and entry[2] in bins for entry in entries)
 
+    def _unreleased_spec(self, name):
+        store = self.specs
+        if not hasattr(store, "done") or name not in store:
+            return set()
+        if store.done(name, self.repos):
+            return set()
+        return {name}
+
+    def _tree_sources(self):
+        names = getattr(self, "_tree_source_names", None)
+        if names is None:
+            names = set()
+            for key in self.specs:
+                names.add(key)
+                spec = self.specs.get(key)
+                rpm_name = getattr(spec, "rpm_name", "") if spec is not None else ""
+                if rpm_name:
+                    names.add(rpm_name)
+            self._tree_source_names = names
+        return names
+
+    def retired_only(self, repo, name, op, want):
+        """True when every repo provider is a binary whose source package has no spec in the tree
+        while an in-tree spec provides the same capability, so the spec must build it instead."""
+        entries = repo_entries(repo, name, op, want)
+        if not entries:
+            return False
+        tree = self._tree_sources()
+        for entry in entries:
+            binary = entry[2] if len(entry) > 2 else None
+            if not binary:
+                return False
+            source = repo.binaries.get(binary)
+            if source is None or source in tree:
+                return False
+        return bool(self.spec_providers(name, op, want))
+
     def served(self, repo, name, op, want):
         entries = repo_entries(repo, name, op, want)
         if not entries:
             return False
-        abis = [entry[1] for entry in repo.provides.get("python(abi)", ()) if entry[1]]
-        if not abis:
+        if self.retired_only(repo, name, op, want):
+            return False
+        newest = self.newest_abi(repo)
+        if newest is None:
             return True
-        newest = max(abis, key=lambda evr: tuple(int(part) for part in re.findall(r"\d+", evr[1])))[1]
         for entry in entries:
             binary = entry[2] if len(entry) > 2 else None
             needs = [have for wanted, _flag, have in repo.requires.get(binary, ()) if wanted == "python(abi)" and have]
@@ -1448,26 +1816,52 @@ class Resolver:
         return getattr(spec, "runtime", ()) or ()
 
     def spec_runtime(self, owners, arch, needed=None):
+        return self.spec_runtime_closure(owners, arch, needed)[0]
+
+    def spec_runtime_closure(self, owners, arch, needed=None):
+        """What installing the new builds of owners drags in, from the specs' runtime Requires.
+
+        Every package in the chain will be published again, and its new binaries carry the
+        Requires of its spec. A buildroot that installs one of them also installs whatever
+        those Requires name, so the walk goes through every binary of a chain source, also
+        when an older published build already serves the name. A Require that no published
+        package serves is only satisfiable by a chain source, which must build first: those
+        come back as the second result with the requirements they have to provide. A Require
+        that neither the repos nor any spec provides comes back as the third result.
+        """
+        if self._closure_chain is not self.chain:
+            self._closure_memo = {}
+            self._closure_chain = self.chain
+        key = (tuple(sorted(owners)), arch, needed or None)
+        cached = self._closure_memo.get(key)
+        if cached is not None:
+            return cached
         repo = self.repos[arch]
-        out = set()
-        needed_name = needed or None
-        queue = [(source, needed_name) for source in sorted(owners)]
-        seen = set(queue)
+        out, reqs, lost = set(), {}, set()
+        queue = [(source, needed or None, source) for source in sorted(owners)]
+        seen = {(source, atom) for source, atom, _origin in queue}
         while queue:
-            source, atom = queue.pop()
-            spec = self.specs.get(source) if hasattr(self.specs, "get") else None
+            source, atom, origin = queue.pop()
+            spec = self.specs.load(source) if hasattr(self.specs, "load") and source in self.specs else None
             for req in self._runtime_reqs(spec, atom):
                 rname, rop, rver = split_atom(req)
-                if not rname or self.served(repo, rname, rop, rver):
+                if not rname or rname.startswith(("rpmlib(", "%", "/", "(")):
                     continue
-                for dep in sorted(self.spec_providers(rname, rop, rver) & self.chain):
-                    if dep != source and dep not in owners:
+                served = self.served(repo, rname, rop, rver)
+                found = self.spec_providers(rname, rop, rver)
+                if not served and not found and not repo_entries(repo, rname, rop, rver):
+                    lost.add("%s (required by %s)" % (rname, source))
+                for dep in sorted(found & self.chain):
+                    if not served and dep not in owners:
                         out.add(dep)
-                    key = (dep, rname)
-                    if dep != source and key not in seen:
-                        seen.add(key)
-                        queue.append(key)
-        return out
+                        reqs.setdefault(dep, set()).add(rname)
+                    step = (dep, rname)
+                    if step not in seen:
+                        seen.add(step)
+                        queue.append((dep, rname, origin))
+        result = (out, reqs, lost)
+        self._closure_memo[key] = result
+        return result
 
     def _bins(self, name, owners):
         found = []
@@ -1510,7 +1904,7 @@ class Resolver:
             clauses = _conjunction_clauses(tree)
             if clauses is not None:
                 name = clauses[0][0]
-                if self._repo_satisfies_all(name, clauses, arch):
+                if self._repo_satisfies_all(name, clauses, arch) and not self.retired_only(self.repos[arch], name, None, None):
                     return Resolution()
                 owners = self._conjunction_providers(name, clauses)
                 if owners & self.chain:
@@ -1822,27 +2216,123 @@ def _layer_item_ok(planner, item, arch, built, current=None):
     text = (item or "").strip()
     if not text or text.startswith("rpmlib("):
         return True
-    if text.startswith("("):
-        result = planner.resolver.requirement(text, arch)
-        if not result.unresolved and not result.owners:
-            return True
-        owners = {show(owner) for owner in result.owners if show(owner) != current}
-        if not owners and not result.unresolved:
-            return True
-        return bool(owners & built)
-    atom, op, want = split_atom(text)
-    if not atom:
+    result = planner.resolver.requirement(text, arch)
+    if result.unresolved:
+        return False
+    owners = {show(owner) for owner in result.owners} - {current}
+    if not owners:
         return True
-    if planner.resolver.served(planner.repos[arch], atom, op, want):
-        gaps, missing, _gap_reqs = planner.resolver.repo_br_gaps(atom, op, want, arch)
-        if missing:
-            return False
-        owners = {show(owner) for owner in gaps if show(owner) != current}
-        if owners:
-            return bool(owners & built)
-        return True
-    owners = {show(owner) for owner in planner.resolver.spec_providers(atom, op, want) if show(owner) != current}
-    return bool(owners & built)
+    return all(owner in built for owner in owners)
+
+
+def _require_label(wanted, op, want):
+    if op and want is not None and want[1]:
+        version = want[1] if not want[2] else "%s-%s" % (want[1], want[2])
+        if want[0] and want[0] != "0":
+            version = "%s:%s" % (want[0], version)
+        return "%s %s %s" % (wanted, op, version)
+    return wanted
+
+
+def _closure_pick(repo, entries, wanted):
+    names = {entry[2] for entry in entries if len(entry) > 2 and entry[2]}
+    if not names:
+        return None
+    pick = wanted if wanted in names else sorted(names)[0]
+    known = getattr(repo, "evrs", {}).get(pick) or set()
+    exact = {tuple(entry[1]) for entry in entries
+             if len(entry) > 2 and entry[2] == pick and entry[0] in ("=", "==") and entry[1] is not None}
+    candidates = (exact & known) or exact or known
+    if not candidates:
+        return pick, None
+    return pick, max(candidates, key=functools.cmp_to_key(evr_compare))
+
+
+def _closure_requires(repo, binary, evr):
+    table = getattr(repo, "requires_evr", None)
+    if table is None or evr is None:
+        return repo.requires.get(binary, ())
+    return table.get((binary, evr), ())
+
+
+def published_closure_failures(planner, layers, jobs=8):
+    text = " : ".join(" ".join(layer) for layer in layers if layer)
+    try:
+        layers, _boots = parse_manual_chain(text)
+    except ValueError:
+        pass
+    chain = {show(name) for layer in layers for name in layer}
+    first = {}
+    for index, layer in enumerate(layers):
+        for name in layer:
+            first.setdefault(show(name), index)
+    specs = [planner.specs.get(name) for name in first]
+    specs = [spec for spec in specs if spec is not None]
+
+    def evaluate(spec):
+        try:
+            return spec.name, planner.own_requirements(spec)
+        except Exception:
+            return spec.name, {}
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        reqs_by = dict(pool.map(evaluate, specs))
+    memo = {}
+
+    def holes(arch, binary, index):
+        key = (arch, binary, index)
+        before = {name for name, at in first.items() if at < index}
+        if key in memo:
+            return memo[key]
+        memo[key] = []
+        repo = planner.repos[arch]
+        found = []
+        visited = {binary}
+        queue = [binary]
+        while queue:
+            current, evr = queue.pop()
+            source = repo.binaries.get(current, current)
+            if source in before:
+                continue
+            for wanted, op, want in _closure_requires(repo, current, evr):
+                if not wanted or wanted.startswith(("rpmlib(", "(", "/", "%")):
+                    continue
+                entries = repo_entries(repo, wanted, op, want)
+                if not entries:
+                    if planner.resolver.spec_providers(wanted, op, want) & before:
+                        continue
+                    found.append((current, source, _require_label(wanted, op, want)))
+                    continue
+                pick = _closure_pick(repo, entries, wanted)
+                if pick and pick not in visited:
+                    visited.add(pick)
+                    queue.append(pick)
+        memo[key] = found
+        return found
+
+    failures = []
+    reported = set()
+    for name, index in sorted(first.items(), key=lambda item: (item[1], item[0])):
+        for arch, items in sorted(reqs_by.get(name, {}).items()):
+            repo = planner.repos.get(arch)
+            if repo is None:
+                continue
+            for item in items:
+                text = (item or "").strip()
+                if not text or text.startswith(("rpmlib(", "(")):
+                    continue
+                wanted, op, want = split_atom(text)
+                pick = _closure_pick(repo, repo_entries(repo, wanted, op, want), wanted)
+                if not pick or first.get(repo.binaries.get(pick[0], pick[0]), index) < index:
+                    continue
+                for current, source, label in holes(arch, pick, index):
+                    key = (name, arch, current, label)
+                    if key in reported:
+                        continue
+                    reported.add(key)
+                    failures.append((index, name, arch, "%s pulls in %s (source %s), which requires %s and nothing "
+                                     "published or built in the chain provides it" % (text, current, source, label)))
+    return failures
 
 
 def layer_builddep_failures(planner, layers, jobs=8):
@@ -1883,6 +2373,25 @@ def layer_builddep_failures(planner, layers, jobs=8):
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             for name, reqs, err in pool.map(one, boot_specs):
                 boot_reqs[name] = (reqs, err)
+    plain = {}
+    for index, layer in enumerate(layers):
+        marks = boot_layers[index] if index < len(boot_layers) else ()
+        for name in layer:
+            base = show(name)
+            spec = planner.specs.get(base)
+            if spec is not None and base not in marks:
+                plain[base] = spec
+
+    def evaluate(spec):
+        try:
+            return spec.name, planner.own_requirements(spec), None
+        except Exception as exc:
+            return spec.name, {}, str(exc) or exc.__class__.__name__
+
+    plain_reqs = {}
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for name, reqs, err in pool.map(evaluate, plain.values()):
+            plain_reqs[name] = (reqs, err)
     built = set()
     for index, layer in enumerate(layers):
         for name in layer:
@@ -1897,10 +2406,9 @@ def layer_builddep_failures(planner, layers, jobs=8):
                     failures.append((index, base, "-", err))
                     continue
             else:
-                try:
-                    reqs = planner.own_requirements(spec)
-                except Exception as exc:
-                    failures.append((index, base, "-", str(exc) or exc.__class__.__name__))
+                reqs, err = plain_reqs[base]
+                if err:
+                    failures.append((index, base, "-", err))
                     continue
             for arch, items in reqs.items():
                 for item in items:
@@ -1977,6 +2485,8 @@ class Planner:
         self.dynamic = dynamic
         self.jobs = jobs
         self.resolver = Resolver(specs, repos, arches)
+        self.resolver.buildroot = self.buildroot
+        self.resolver.base_check = {}
         self.progress = progress or (lambda message: None)
         self.dynamic_cache = {}
         self.futures = {}
@@ -1984,17 +2494,67 @@ class Planner:
         self.escalated = False
         self.edge_arches = defaultdict(set)
         self.edge_reqs = defaultdict(set)
+        self._environment_ts = None
         self.warnings = {}
         self.bootstrap = {}
         self.self_needs = set()
         self.alt_cache = {}
-        self.commit_cache = {}
         self.fresh_notes = {}
         self.force = set()
         self.stale_first = set()
+        self.boot_cache = {}
+        self.boot_brs = {}
+        self._commit_times = None
+        self.history = None
+        self._convergence = {}
+        self._missing = {}
+        self._incomplete = {}
+        self._commit_lock = threading.Lock()
+        threading.Thread(target=self.commit_index, daemon=True).start()
+        self.gir_delta_cache = {}
+
+    def _repo_serves_edge(self, name, owner):
+        reqs = self.edge_reqs.get((name, owner))
+        if not reqs:
+            return False
+        arches = self.edge_arches.get((name, owner)) or set(self.arches)
+        for arch in arches:
+            repo = self.repos.get(arch)
+            if repo is None:
+                return False
+            for item in reqs:
+                text = item.strip()
+                if not text or text.startswith(("rpmlib(", "%")):
+                    continue
+                if text.startswith("("):
+                    result = self.resolver.requirement(text, arch)
+                    if result.unresolved or result.owners:
+                        return False
+                    continue
+                atom, op, want = split_atom(text)
+                if atom and not self.resolver.served(repo, atom, op, want):
+                    return False
+        return True
+
+    def boot_capability_gap(self, name, owner):
+        """True when a bootstrap-capable owner must be rebuilt in its full form for a consumer.
+
+        The consumer asks for pkgconfig() or cmake() capabilities that the spec provides
+        in its full form and the published build lacks. Those capabilities come from files
+        the bootstrap form leaves out, so the planner pulls the full build in itself.
+        """
+        light = getattr(self.specs, "light", {}).get(owner)
+        if light is None or "bootstrap" not in (getattr(light, "flags", None) or ()):
+            return False
+        reqs = self.edge_reqs.get((name, owner), ())
+        names = [split_atom(text)[0] for text in reqs if not text.startswith("(")]
+        return bool(reqs) and len(names) == len(reqs) and all(item.startswith(("pkgconfig(", "cmake(")) for item in names)
 
     def _spec_would_satisfy(self, name, owner):
-        for text in self.edge_reqs.get((name, owner), ()):
+        texts = self.edge_reqs.get((name, owner), ())
+        if not texts:
+            return False
+        for text in texts:
             if text.startswith("("):
                 parsed = parse_rich(text)
                 clauses = _conjunction_clauses(parsed)
@@ -2009,23 +2569,48 @@ class Planner:
                     return False
         return True
 
-    def _commit_ts(self, name):
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(self.tool.root), "log", "-1", "--no-merges", "--format=%ct", "--", name],
-                capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode == 0:
-            value = result.stdout.strip()
-            if value.isdigit():
-                return int(value)
-        return None
+    def commit_index(self):
+        with self._commit_lock:
+            if self._commit_times is None:
+                times = {}
+                try:
+                    result = subprocess.run(
+                        ["git", "-C", str(self.tool.root), "log", "--no-merges", "--relative", "--name-only",
+                         "--format=@%ct"],
+                        capture_output=True, text=True, timeout=300)
+                except (OSError, subprocess.SubprocessError):
+                    result = None
+                if result is not None and result.returncode == 0:
+                    stamp = None
+                    for line in result.stdout.splitlines():
+                        if line.startswith("@") and line[1:].isdigit():
+                            stamp = int(line[1:])
+                        elif line and stamp is not None:
+                            times.setdefault(line.split("/", 1)[0], stamp)
+                self._commit_times = times
+            return self._commit_times
 
     def commit_ts(self, name):
-        if name not in self.commit_cache:
-            self.commit_cache[name] = self._commit_ts(name)
-        return self.commit_cache[name]
+        return self.commit_index().get(name)
+
+    def environment_ts(self):
+        """Newest commit to a spec that builds a buildroot base binary.
+
+        Those packages decide how every build runs (macros, toolchain, build helpers), so a
+        build that ran before such a change says nothing about what the same spec builds now.
+        """
+        if self._environment_ts is None:
+            latest = 0
+            owners = set()
+            for base in self.buildroot.values():
+                if isinstance(base, dict):
+                    owners |= {self.resolver.binary_owner.get(binary) for binary in base}
+            for owner in sorted(item for item in owners if item):
+                ts = self.commit_ts(owner)
+                if ts is not None and ts > latest:
+                    latest = ts
+            self._environment_ts = latest
+        return self._environment_ts or None
 
     def stale(self, name):
         ts = self.commit_ts(name)
@@ -2041,8 +2626,9 @@ class Planner:
                 return True
         return False
 
-    def dynamic_buildrequires(self, spec, arch):
-        key = spec.name, arch
+    def dynamic_buildrequires(self, spec, arch, extra=()):
+        extra = tuple(extra)
+        key = (spec.name, arch) + ((extra,) if extra else ())
         if key in self.dynamic_cache:
             return self.dynamic_cache[key]
         try:
@@ -2051,7 +2637,13 @@ class Planner:
             import chain_metadata as metadata
         cli = self.tool.cli
         path = Path(spec.path)
-        expanded = self.tool.expanded(arch, path)
+        expanded = self.tool.expanded(arch, path, list(extra))
+        if "echo 'pyproject-rpm-macros'" in expanded:
+            loads = list(extra)
+            for macro_file in self.tool.macro_index.get("pyproject-rpm-macros", ()):
+                loads += ["--load", self.tool.lua_fixed(macro_file)]
+            if loads:
+                expanded = self.tool.expanded(arch, path, loads)
         binaries = [{"name": item["name"], "version": item["evr"][1], "provides": [], "requires": []}
                     for item in spec.binaries
                     if not (item["name"].startswith("rust-") and item["name"].endswith("-devel"))]
@@ -2069,6 +2661,25 @@ class Planner:
 
         self.dynamic_cache[key] = [item for item in dict.fromkeys(value) if not selfref(item)]
         return self.dynamic_cache[key]
+
+    def with_dynamic(self, spec, full, boot):
+        full = {arch: list(items) for arch, items in full.items()}
+        boot = {arch: list(items) for arch, items in boot.items()}
+        for arch in spec.arches:
+            dfull, dboot = self.gated_dynamic(spec, arch)
+            full.setdefault(arch, []).extend(dfull)
+            boot.setdefault(arch, []).extend(dboot)
+        return full, boot
+
+    def gated_dynamic(self, spec, arch):
+        if not (self.dynamic and spec.dynamic and not spec.error):
+            return [], []
+        try:
+            full = self.dynamic_buildrequires(spec, arch)
+            boot = self.dynamic_buildrequires(spec, arch, worker_bootstrap_args())
+        except Exception:
+            return [], []
+        return full, boot
 
     def dynamic_all(self, spec):
         found, errors, warnings = {}, [], []
@@ -2089,12 +2700,18 @@ class Planner:
                     break
         return found, list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
 
+    def buildrequires_with(self, spec, arch, extra):
+        return [line.strip() for line in self.tool.query(
+            arch, Path(spec.path), "buildrequires", extra=extra).splitlines() if line.strip()]
+
     def own_requirements(self, spec, extra=(), dynamic=None):
         out = {}
         for arch in spec.arches:
             if extra:
-                requirements = [line.strip() for line in self.tool.run(
-                    arch, Path(spec.path), ["-q", "--buildrequires"], extra).splitlines() if line.strip()]
+                if list(extra) == worker_bootstrap_args() and (spec.name, arch) in self.boot_brs:
+                    requirements = list(self.boot_brs[(spec.name, arch)])
+                else:
+                    requirements = self.buildrequires_with(spec, arch, extra)
             else:
                 requirements = list(spec.brs.get(arch, ()))
             if dynamic and arch in dynamic:
@@ -2128,7 +2745,17 @@ class Planner:
         found = set()
         for arch, items in requirements.items():
             repo = self.repos[arch]
+            flat = []
             for item in items:
+                text = item.strip()
+                if text.startswith("(") and text.endswith(")"):
+                    inner = text[1:-1]
+                    if re.search(r"\s(?:if|unless|or)\s", inner):
+                        continue
+                    flat += [part.strip() for part in re.split(r"\s+(?:with|and)\s+", inner)]
+                else:
+                    flat.append(item)
+            for item in flat:
                 atom, op, want = split_atom(item)
                 if not atom or atom.startswith("%") or atom.startswith("("):
                     continue
@@ -2140,21 +2767,32 @@ class Planner:
                     continue
                 if not named:
                     continue
-                virtual = "python3dist(%s)" % re.sub(r"[-_.]+", "-", named[1]).lower()
-                if self.resolver.served(repo, virtual, None, None):
+                if self.resolver.served(repo, atom, op, want):
                     continue
+                virtual = "python3dist(%s)" % re.sub(r"[-_.]+", "-", named[1]).lower()
                 owners = self.resolver.spec_providers(atom, op, want) or self.resolver.spec_providers(virtual, None, None)
+                for owner in owners:
+                    self._edge(spec.name, owner, arch, item, types.SimpleNamespace(gap_reqs={}))
                 found |= owners
         found.discard(spec.name)
         return found
 
     def resolve_spec(self, spec, requirements):
         owners, unresolved = set(), set()
+        gir = self.gir_consumer(spec)
         for arch, items in requirements.items():
             for item in items:
                 result = self.resolver.requirement(item, arch)
                 owners |= result.owners
                 unresolved |= result.unresolved
+                if not result.owners and not result.unresolved and gir:
+                    atom, op, want = split_atom(item)
+                    if atom and not atom.startswith(("%", "/")):
+                        boot = self.boot_gir_providers(arch, atom, op, want)
+                        if boot:
+                            owners |= boot
+                            for owner in boot:
+                                self._edge(spec.name, owner, arch, item, result)
                 if result.owners == {spec.name}:
                     self.self_needs.add(spec.name)
                     atom, op, want = split_atom(item)
@@ -2176,6 +2814,67 @@ class Planner:
         else:
             self.edge_reqs[(name, owner)].add(item)
 
+    def hard_stop(self, name, problem):
+        spec = self.specs.get(name)
+        raise HardStop("package %s, spec %s: %s" % (name, getattr(spec, "path", None) or name, problem))
+
+    def evaluate_forms(self, name, spec):
+        try:
+            self._boot_records(spec, ())
+            if "bootstrap" in (getattr(spec, "flags", None) or ()):
+                self._boot_records(spec, worker_bootstrap_args())
+        except Exception as exc:
+            self.hard_stop(name, "the spec does not evaluate, so a published build cannot be compared with it: %s" % exc)
+
+    def published_missing(self, name, spec, arch):
+        """Binaries the spec packages on this arch that no published build holds at their own EVR or newer.
+
+        A bootstrap switch names the binaries only the full form builds, so those count even when their
+        file list is generated at build time."""
+        key = (name, arch)
+        if key not in self._missing:
+            repo = self.repos.get(arch)
+            missing = []
+            if repo is not None:
+                packaged = packaged_binaries(self.tool.expanded(arch, Path(spec.path), ()), spec.name)
+                if "bootstrap" in (getattr(spec, "flags", None) or ()):
+                    boot = {row["name"] for row in self._boot_records(spec, worker_bootstrap_args(), arch)}
+                    packaged |= {row["name"] for row in self._boot_records(spec, (), arch)} - boot
+                sources = {spec.name, getattr(spec, "rpm_name", None) or spec.name}
+                for row in self._boot_records(spec, (), arch):
+                    binary = row["name"]
+                    if binary not in packaged:
+                        continue
+                    evr = tuple(row["evr"])
+                    if binary in repo.binaries and repo.binaries[binary] not in sources and not any(
+                            entry[1] is not None and (len(entry) < 3 or entry[2] == binary)
+                            and evr_compare(tuple(entry[1]), evr) == 0
+                            for entry in repo.provides.get(binary, ())):
+                        missing.append(binary)
+                        continue
+                    if not any(entry[1] is not None and (len(entry) < 3 or entry[2] == binary)
+                               and evr_compare(tuple(entry[1]), evr) >= 0
+                               for entry in repo.provides.get(binary, ())):
+                        missing.append(binary)
+            self._missing[key] = sorted(set(missing))
+        return self._missing[key]
+
+    def published_incomplete(self, name):
+        """The missing binaries when a published build of the current NVR lacks some the spec packages."""
+        if name not in self._incomplete:
+            found = []
+            spec = self.specs.load(name)
+            if not spec.error and spec.evr is not None:
+                self.evaluate_forms(name, spec)
+                for arch in spec.arches:
+                    missing = self.published_missing(name, spec, arch)
+                    if missing:
+                        self.require_full_form_reachable(name, spec, arch, missing)
+                        found = missing
+                        break
+            self._incomplete[name] = found
+        return self._incomplete[name]
+
     def published_bootstrap(self, name):
         """True when the published build of the current NVR is the bootstrap form.
 
@@ -2189,31 +2888,285 @@ class Planner:
         spec = store.load(name)
         if spec.error or spec.evr is None:
             return False
-        try:
-            full = {row["name"] for row in self._boot_records(spec, ())}
-            boot = {row["name"] for row in self._boot_records(spec, worker_bootstrap_args())}
-        except Exception:
-            return False
-        evr = tuple(spec.evr)
+        self.evaluate_forms(name, spec)
         for arch in spec.arches:
-            repo = self.repos.get(arch)
-            if repo is None:
-                continue
-            for binary in sorted(full - boot):
-                if not any(entry[1] == evr and (len(entry) < 3 or entry[2] == binary)
-                           for entry in repo.provides.get(binary, ())):
-                    return True
+            full = {row["name"] for row in self._boot_records(spec, (), arch)}
+            boot = {row["name"] for row in self._boot_records(spec, worker_bootstrap_args(), arch)}
+            if full - boot and set(self.published_missing(name, spec, arch)) & (full - boot):
+                return True
         return False
+
+    def check_bootstrap_layouts(self):
+        """Every spec with a bootstrap switch must have a bootstrap form that removes a static BuildRequires."""
+        light = getattr(self.specs, "light", {})
+        names = sorted(name for name, entry in light.items()
+                       if name in self.specs and "bootstrap" in (getattr(entry, "flags", None) or ()))
+
+        def probe(name):
+            spec = self.specs.load(name)
+            if spec.error or spec.evr is None:
+                return None
+            self.evaluate_forms(name, spec)
+            removed_any = False
+            for arch in spec.arches:
+                full = set(self.buildrequires_with(spec, arch, ()))
+                boot = set(self.buildrequires_with(spec, arch, worker_bootstrap_args()))
+                if full - boot:
+                    removed_any = True
+                    used = self.bootstrap_removed_tools(spec, arch, full - boot)
+                    if used:
+                        return "package %s, spec %s: --with bootstrap removes BuildRequires whose programs the "\
+                               "bootstrap build still runs on %s (%s). the bootstrap build cannot succeed" % (
+                                   name, spec.path, arch, ", ".join(used))
+            if removed_any:
+                return None
+            return "package %s, spec %s: --with bootstrap removes no static BuildRequires on %s. the bootstrap "\
+                   "form is chosen from the BuildRequires that cannot be installed, so it can never be chosen "\
+                   "and a build of this spec cannot be told apart as bootstrap or full" % (
+                       name, spec.path, ", ".join(spec.arches))
+
+        with ThreadPoolExecutor(max_workers=max(self.jobs * 2, 8)) as pool:
+            problems = [text for text in pool.map(probe, names) if text]
+        if problems:
+            raise HardStop("faulty bootstrap layout in %d spec(s)\n  " % len(problems) + "\n  ".join(problems))
+
+    def check_binary_owners(self):
+        light = getattr(self.specs, "light", {})
+        claims = defaultdict(set)
+        for name, entry in light.items():
+            if name not in self.specs:
+                continue
+            for item in getattr(entry, "binaries", None) or ():
+                binary = item.get("name") if isinstance(item, dict) else None
+                if binary and "%" not in binary:
+                    claims[binary].add(name)
+        suspects = sorted({name for owners in claims.values() if len(owners) > 1 for name in owners})
+
+        def probe(name):
+            spec = self.specs.load(name)
+            if spec.error:
+                return name, None
+            return name, {item.get("name") for item in spec.binaries or () if item.get("name")}
+
+        exact = {}
+        with ThreadPoolExecutor(max_workers=max(self.jobs * 2, 8)) as pool:
+            for name, names in pool.map(probe, suspects):
+                exact[name] = names
+        problems = []
+        for binary, owners in sorted(claims.items()):
+            if len(owners) < 2:
+                continue
+            real = sorted(owner for owner in owners if exact.get(owner) and binary in exact[owner])
+            if len(real) > 1:
+                problems.append("binary package %s is built by %s" % (binary, ", ".join(real)))
+        if problems:
+            raise HardStop("binary packages built by more than one spec in %d case(s). each build of one spec "
+                           "replaces the other spec's build of that binary in the side tag, and the provides only "
+                           "the replaced build carried stop resolving\n  " % len(problems) + "\n  ".join(problems))
+
+    _SCRIPT_SECTIONS = ("%prep", "%conf", "%build", "%install", "%check")
+    _SECTION_START = re.compile(r"^%(?:prep|conf|build|install|check|files|package|description|changelog|pre|post|preun|postun|pretrans|posttrans|trigger\w*|generate_buildrequires|verifyscript)\b")
+
+    def bootstrap_removed_tools(self, spec, arch, removed):
+        """Programs from BuildRequires the bootstrap form removes that its own build scripts still run."""
+        repo = self.repos.get(arch) if hasattr(self.repos, "get") else None
+        if repo is None:
+            return []
+        if not hasattr(self, "_bin_owners"):
+            self._bin_owners = {}
+        owners_bins = self._bin_owners.get(arch)
+        if owners_bins is None:
+            owners_bins = {}
+            for key, entries in repo.provides.items():
+                if key.startswith(("/usr/bin/", "/usr/sbin/")):
+                    base = key.rsplit("/", 1)[1]
+                    for entry in entries:
+                        owners_bins.setdefault(entry[2], set()).add(base)
+            self._bin_owners[arch] = owners_bins
+        lines = []
+        keep = False
+        for line in self.tool.expanded(arch, Path(spec.path), worker_bootstrap_args()).splitlines():
+            if self._SECTION_START.match(line):
+                keep = line.split()[0] in self._SCRIPT_SECTIONS
+                continue
+            if keep:
+                if lines and lines[-1].endswith("\\"):
+                    lines[-1] = lines[-1][:-1] + " " + line
+                else:
+                    lines.append(line)
+        tokens = self.script_commands(lines)
+        source = getattr(spec, "rpm_name", None) or spec.name
+        own = {item.get("name") for item in spec.binaries or ()}
+        own |= {binary for binary, owner in repo.binaries.items() if owner == source}
+        own |= set(self.buildroot.get(arch) or ())
+        found = []
+        for requirement in sorted(removed):
+            req = requirement.split()[0]
+            bins = set()
+            if req.startswith(("/usr/bin/", "/usr/sbin/")):
+                bins.add(req.rsplit("/", 1)[1])
+            for entry in repo.provides.get(req, ()):
+                if entry[2] not in own:
+                    bins |= owners_bins.get(entry[2], set())
+            hit = sorted(bins & tokens)
+            if hit:
+                found.append("%s runs %s" % (req, " ".join(hit[:3])))
+        return found
+
+    _SHELL_WORDS = frozenset(("if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "in",
+                              "case", "esac", "!", "{", "}", "time", "exec", "env", "command", "nice"))
+    _SHELL_PUNCT = ";&|()`"
+
+    @staticmethod
+    def script_commands(lines):
+        """Program names run at command position in shell lines, with oreon-build subcommands."""
+        found = set()
+        for line in lines:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=Planner._SHELL_PUNCT)
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+            try:
+                words = list(lexer)
+            except ValueError:
+                continue
+            start = True
+            previous = None
+            for word in words:
+                if word and set(word) <= set(Planner._SHELL_PUNCT):
+                    start = True
+                    previous = None
+                    continue
+                if start:
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word) or word in Planner._SHELL_WORDS:
+                        continue
+                    base = word.rsplit("/", 1)[-1]
+                    found.add(base)
+                    start = False
+                    previous = base
+                    continue
+                if previous == "oreon-build" and not word.startswith("-"):
+                    found.add(word)
+                    found.add(word.split("-", 1)[0])
+                previous = None
+        return found
+
+    def require_full_form_reachable(self, name, spec, arch, missing):
+        """A build planned as a full build that still left binaries missing must not be planned again."""
+        if self.history is None:
+            return
+        key = (name, arch)
+        if key not in self._convergence:
+            stamps = [ts for ts in (self.commit_ts(name), self.environment_ts()) if ts is not None]
+            since = max(stamps) if stamps else None
+            runs = [run for run in self.history(name, arch) if since is None or run["created"] >= since]
+            self._convergence[key] = [run for run in runs if not run["bootstrap"]]
+        runs = self._convergence[key]
+        if not runs:
+            return
+        self.hard_stop(name, "%d successful full build(s) of this spec on %s since its last commit (jobs %s, chains %s) "
+                             "still left the NVR published without %s. planning another build repeats the result"
+                       % (len(runs), arch, ", ".join(str(run["job"]) for run in runs),
+                          ", ".join(sorted({str(run["plan"]) for run in runs})), ", ".join(missing[:4])))
+
+    def published_boot_form(self, name):
+        """True when the current NVR is published on every arch and only in its bootstrap form."""
+        if name not in self.boot_cache:
+            self.boot_cache[name] = bool(self.specs.done(name, self.repos)) and self.published_bootstrap(name)
+        return self.boot_cache[name]
+
+    def boot_gir_gap(self, name):
+        """True when the bootstrap form of a published build lacks gir files the full form ships.
+
+        A gir-generating consumer needs those files at build time (g-ir-scanner includes),
+        and rpm cannot express that need, so the planner pulls the full build in itself.
+        """
+        if name not in self.gir_delta_cache:
+            found = False
+            spec = self.specs.get(name)
+            if spec is not None and not spec.error:
+                try:
+                    boot_girs = set()
+                    for row in self._boot_records(spec, worker_bootstrap_args()):
+                        for item in row["provides"]:
+                            if "gir-1.0" in item[0] or item[0].endswith(".gir"):
+                                boot_girs.add(item[0])
+                    for row in self._boot_records(spec, ()):
+                        for item in row["provides"]:
+                            if ("gir-1.0" in item[0] or item[0].endswith(".gir")) and item[0] not in boot_girs:
+                                found = True
+                                break
+                        if found:
+                            break
+                except Exception:
+                    found = False
+            self.gir_delta_cache[name] = found
+        return self.gir_delta_cache[name]
+
+    def boot_gir_providers(self, arch, atom, op, want):
+        """In-tree sources whose published build is the bootstrap form and whose full form is
+        what a gir-generating consumer needs. A requirement served only by those pulls the
+        source's full build into the chain ahead of the consumer."""
+        repo = self.repos.get(arch)
+        if repo is None:
+            return set()
+        sources = set()
+        for entry in repo_entries(repo, atom, op, want):
+            binary = entry[2] if len(entry) > 2 and entry[2] else None
+            source = repo.binaries.get(binary) if binary else None
+            if source:
+                sources.add(source)
+        found = set()
+        for source in sources:
+            if source not in self.specs:
+                continue
+            if self.published_boot_form(source) and self.boot_gir_gap(source):
+                found.add(source)
+        return found
+
+    def warm_published_boot(self):
+        if getattr(self, "_boot_warmed", False):
+            return
+        self._boot_warmed = True
+        self.check_bootstrap_layouts()
+        self.check_binary_owners()
+        names = sorted(name for name in getattr(self.specs, "light", {})
+                       if name in self.specs and self.specs.done(name, self.repos))
+
+        def probe(name):
+            self.published_incomplete(name)
+            if self.published_boot_form(name):
+                self.boot_gir_gap(name)
+
+        with ThreadPoolExecutor(max_workers=max(self.jobs * 2, 8)) as pool:
+            list(pool.map(probe, names))
+
+    def gir_consumer(self, spec):
+        cached = getattr(self, "_gir_consumers", None)
+        if cached is None:
+            cached = {}
+            self._gir_consumers = cached
+        if spec.name not in cached:
+            cached[spec.name] = any(
+                "gobject-introspection-devel" in item or "pkgconfig(gobject-introspection-1.0)" in item
+                for items in spec.brs.values() for item in items)
+        return cached[spec.name]
 
     def prepare(self, name):
         store = self.specs
         if store.done(name, self.repos) and name not in self.force:
-            if not self.published_bootstrap(name):
+            missing = self.published_incomplete(name)
+            if not missing:
                 return None
             self.force.add(name)
-            self.fresh_notes[name] = "published build of " + name + " is the bootstrap form, rebuilding"
+            self.fresh_notes[name] = "published build of %s lacks %s, rebuilding" % (name, ", ".join(missing[:4]))
         spec = store.load(name)
         self.resolver.refresh(spec)
+        if "bootstrap" in (getattr(spec, "flags", None) or ()) and not spec.error:
+            for arch in spec.arches:
+                try:
+                    self.boot_brs[(name, arch)] = self.buildrequires_with(spec, arch, worker_bootstrap_args())
+                except PlanError:
+                    pass
         if self.dynamic and spec.dynamic and not spec.error:
             self.futures[name] = self.dyn_pool.submit(self.dynamic_all, spec)
         return spec
@@ -2244,6 +3197,7 @@ class Planner:
         pool = ThreadPoolExecutor(max_workers=self.jobs)
         self.dyn_pool = ThreadPoolExecutor(max_workers=max(self.jobs * 4, 32))
         try:
+            self.warm_published_boot()
             while True:
                 pending = [name for name in needed if name not in checked]
                 for name, result in zip(pending, pool.map(self.prepare, pending)):
@@ -2288,17 +3242,47 @@ class Planner:
                             if self._future_edge_ok(name, owner):
                                 graph[name].add(owner)
                                 continue
-                            if self._spec_would_satisfy(name, owner):
+                            if self.published_incomplete(owner):
                                 done.discard(owner)
                                 self.force.add(owner)
-                                checked.discard(owner)
-                                store.load(owner)
-                                self.fresh_notes[owner] = ("published build of " + owner + " lacks provides the current spec generates, rebuilding")
-                                graph[name].add(owner)
-                                fresh.append(owner)
+                                self.fresh_notes[owner] = "published build of %s lacks %s, rebuilding" % (
+                                    owner, ", ".join(self.published_incomplete(owner)[:4]))
+                            elif self.stale(owner):
+                                done.discard(owner)
+                                self.force.add(owner)
+                                self.fresh_notes[owner] = "spec changed after the last published build of " + owner + ", rebuilding"
+                            elif (self._spec_would_satisfy(name, owner) and not self._repo_serves_edge(name, owner)
+                                  and self.boot_capability_gap(name, owner)):
+                                done.discard(owner)
+                                self.force.add(owner)
+                                self.fresh_notes[owner] = ("published build of " + owner
+                                                           + " is missing capabilities its full form provides, rebuilding")
+                            elif self._spec_would_satisfy(name, owner) and not self._repo_serves_edge(name, owner):
+                                wanted = ", ".join(sorted(self.edge_reqs[(name, owner)])[:4])
+                                reasons[name].append(
+                                    "nothing provides " + wanted
+                                    + ". published " + owner
+                                    + " does not provide it. add the Provide to that spec")
                                 continue
-                            wanted = ", ".join(sorted(self.edge_reqs[(name, owner)])[:4])
-                            reasons[name].append("needs " + owner + " but the published build lacks " + wanted + " (spec changed without a Release bump or the spec claims a bogus provide)")
+                            elif self._spec_would_satisfy(name, owner):
+                                reqs = self.edge_reqs.get((name, owner), ())
+                                names = [split_atom(text)[0] for text in reqs]
+                                if reqs and names and all(item.startswith("cmake(") for item in names):
+                                    done.discard(owner)
+                                    self.force.add(owner)
+                                    self.fresh_notes[owner] = "published build has no cmake() provides, rebuilding"
+                                else:
+                                    graph[name].add(owner)
+                                    continue
+                            else:
+                                wanted = ", ".join(sorted(self.edge_reqs[(name, owner)])[:4])
+                                reasons[name].append("needs " + owner + " but the published build lacks " + wanted + " (spec changed without a Release bump or the spec claims a bogus provide)")
+                                continue
+                            checked.discard(owner)
+                            store.load(owner)
+                            graph[name].add(owner)
+                            fresh.append(owner)
+                            continue
                         else:
                             graph[name].add(owner)
                             if owner not in seen:
@@ -2371,8 +3355,8 @@ class Planner:
                 continue
             extra = ["--with", "bootstrap"]
             try:
-                full = self.own_requirements(spec)
-                boot = self.own_requirements(spec, extra=extra)
+                full, boot = self.with_dynamic(spec, self.own_requirements(spec),
+                                               self.own_requirements(spec, extra=extra))
             except PlanError:
                 continue
             gap_fn = _handler(spec).gated_requires
@@ -2447,17 +3431,17 @@ class Planner:
                     return True
         return False
 
-    def _boot_records(self, spec, extra):
+    def _boot_records(self, spec, extra, arch=None):
         cached = getattr(self, "_boot_record_cache", None)
         if cached is None:
             cached = {}
             self._boot_record_cache = cached
-        key = (spec.name, tuple(extra))
+        arch = arch or (spec.arches[0] if spec.arches else "x86_64")
+        key = (spec.name, tuple(extra), arch)
         if key in cached:
             return cached[key]
-        arch = spec.arches[0] if spec.arches else "x86_64"
         records = []
-        for record in self.tool.run(arch, Path(spec.path), ["-q", "--qf", _FMT], extra).split("\x1e"):
+        for record in self.tool.query(arch, Path(spec.path), "binaries", _FMT, extra).split("\x1e"):
             if not record.strip():
                 continue
             head, _, rest = record.partition("\x1f")
@@ -2517,7 +3501,7 @@ class Planner:
         fmt = "%{NAME}\x1f[%{REQUIRENAME}\x1c%{REQUIREFLAGS:depflags}\x1c%{REQUIREVERSION}\x1d]\x1e"
         arch = spec.arches[0] if spec.arches else "x86_64"
         owners = set()
-        for record in self.tool.run(arch, Path(spec.path), ["-q", "--qf", fmt], extra).split("\x1e"):
+        for record in self.tool.query(arch, Path(spec.path), "binaries", fmt, extra).split("\x1e"):
             if not record.strip():
                 continue
             _head, _, tail = record.partition("\x1f")
@@ -2636,7 +3620,15 @@ class Planner:
             else:
                 notes[name] = "listed twice, the first build bootstraps itself while its BuildRequires do not resolve"
 
+    def warm_bootstrap(self, graph):
+        names = sorted(show(node) for node in graph)
+        todo = [name for name in names
+                if name in self.specs and alt_args(self.specs[name]) and not nvr_is_published(self, name)]
+        with ThreadPoolExecutor(max_workers=max(self.jobs * 2, 8)) as pool:
+            list(pool.map(lambda name: self.bootstrap_changes(self.specs[name]), todo))
+
     def split_cycles(self, graph, reasons, notes):
+        self.warm_bootstrap(graph)
         self.split_multi(graph, reasons, notes)
         self.split_self(graph, reasons, notes)
         self.split_multi(graph, reasons, notes)
@@ -2742,7 +3734,7 @@ class Planner:
                 if source != name and binary != name:
                     continue
                 for wanted, rop, rwant in repo.requires.get(binary, ()):
-                    if not wanted or wanted.startswith(("rpmlib(", "/")):
+                    if not wanted or wanted.startswith(("rpmlib(", "/", "(")):
                         continue
                     if owner in self.resolver.spec_providers(wanted, rop, rwant):
                         return True
@@ -2750,12 +3742,15 @@ class Planner:
 
     def bootstrap_gap_owners(self, name):
         spec = self.specs[name]
-        full = self.own_requirements(spec)
-        boot = self.own_requirements(spec, extra=worker_bootstrap_args())
+        full, boot = self.with_dynamic(spec, self.own_requirements(spec),
+                                       self.own_requirements(spec, extra=worker_bootstrap_args()))
         gap_fn = _handler(spec).gated_requires
         found = set()
         for arch in spec.arches:
             for req in gap_fn(full.get(arch, ()), boot.get(arch, ())):
+                if req.strip().startswith("("):
+                    found |= set(self.resolver.requirement(req.strip(), arch).owners)
+                    continue
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith("%"):
                     continue
@@ -3063,10 +4058,14 @@ class Planner:
         all build first, the package waits for them and still precedes the rest
         of the chain. A stale replacement (see stale_replacement()) goes ahead
         of the other replacements too, in its own leading layers. A package
-        is listed twice only when its early build is a bootstrap build.
+        is listed twice only when its early build is a bootstrap build. Both
+        builds publish the same NVR, and the full build replaces the bootstrap
+        build's files, so the full build also goes before every build that does
+        not lead to it.
         """
         heads, first, stale_heads, stale_first = [], set(), [], set()
         late_heads = []
+        full_heads = []
         names = sorted(key for key in graph if not key.endswith(BOOT) and key not in self.done
                        and not reasons.get(key)
                        and (self.replaced(key) or self.buildroot_update(key)))
@@ -3108,6 +4107,8 @@ class Planner:
                 notes[name] = self.lead_reason(name) + ", built before the rest of the chain after its BuildRequires"
                 continue
             heads.append(node)
+            if node == name + BOOT and name in graph:
+                full_heads.append(name)
             first |= set(early.values())
             if name in stale:
                 stale_heads.append(node)
@@ -3147,6 +4148,11 @@ class Planner:
                 graph[key].update(h for h in stale_heads if key not in stale_from[h])
             if key not in first and key not in stale_first and key not in waiting:
                 graph[key].update(h for h in late_heads if key not in late_from[h])
+        for head in dict.fromkeys(full_heads):
+            before = predecessors([head])
+            for key in graph:
+                if key != head and key not in before:
+                    graph[key].add(head)
 
     def bootstrap_changes(self, spec):
         """True when --with bootstrap changes BuildRequires or output packages."""
@@ -3180,13 +4186,18 @@ class Planner:
         spec = self.specs[name]
         if not self.bootstrap_changes(spec):
             return False
-        full = self.own_requirements(spec)
-        boot = self.own_requirements(spec, extra=worker_bootstrap_args())
+        full, boot = self.with_dynamic(spec, self.own_requirements(spec),
+                                       self.own_requirements(spec, extra=worker_bootstrap_args()))
         gap_fn = _handler(spec).gated_requires
         for arch in spec.arches:
             gap = gap_fn(full.get(arch, ()), boot.get(arch, ()))
             repo = self.repos[arch]
             for req in gap:
+                if req.strip().startswith("("):
+                    result = self.resolver.requirement(req.strip(), arch)
+                    if result.unresolved or result.owners:
+                        return True
+                    continue
                 atom, op, want = split_atom(req)
                 if not atom or atom.startswith("%"):
                     continue

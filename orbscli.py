@@ -3354,24 +3354,6 @@ def _soname_spec_guesses(atom: str) -> list[str]:
     for i in range(len(parts), 0, -1):
         push("-".join(parts[:i]))
         push("".join(parts[:i]))
-    if stem.startswith("Qt6") and len(stem) > 3:
-        rest = stem[3:]
-        qt = {
-            "Qml": "qt6-qtdeclarative",
-            "Quick": "qt6-qtdeclarative",
-            "QuickControls2": "qt6-qtquickcontrols2",
-            "Gui": "qt6-qtbase",
-            "Core": "qt6-qtbase",
-            "Widgets": "qt6-qtbase",
-            "Network": "qt6-qtbase",
-            "DBus": "qt6-qtbase",
-            "OpenGL": "qt6-qtbase",
-            "Wayland": "qt6-qtwayland",
-        }
-        for key, spec in qt.items():
-            if rest == key or rest.startswith(key):
-                push(spec)
-                break
     return out
 
 
@@ -3910,11 +3892,6 @@ _LUA_MODULE_NAMES = ("oreon.common", "oreon.srpm.python", "oreon.srpm.fonts",
                      "oreon.srpm.forge", "oreon.srpm._forge_util", "oreon.rpm.pyproject_getopt")
 
 
-def _lua_load(name: str, module: Path) -> str:
-    return ('(package.loaded["%s"] or (function() package.loaded["%s"] = dofile("%s") '
-            'return package.loaded["%s"] end)())' % (name, name, module, name))
-
-
 def _distro_lua_dir(spec_root: Path, tmp: Path) -> str | None:
     """Copy the tree's lua modules into a cwd rpm's ./?.lua path can require."""
     lua_dir = Path(tmp) / "oreon-lua"
@@ -3929,7 +3906,7 @@ def _distro_lua_dir(spec_root: Path, tmp: Path) -> str | None:
         for name in _LUA_MODULE_NAMES:
             module = lua_dir / (name.replace(".", "/") + ".lua")
             text = re.sub(r"require\s*(\(\s*)?(['\"])%s\2(\s*\))?" % re.escape(name),
-                          _lua_load(name, module).replace("\\", "\\\\"), text)
+                          'dofile("%s")' % module, text)
         d.write_text(text, encoding="utf-8")
         made = True
     return str(lua_dir) if made else None
@@ -9860,128 +9837,156 @@ def cmd_bulk_bump(
     )
 
 
-def _pkghash_name_score(package: str, name: str) -> int:
-    if name == package:
-        return 2
-    if name.endswith("-debuginfo") or name.endswith("-debugsource"):
-        return -1
-    if name.startswith(package + "-"):
-        return 1
-    return 0
+def _pkghash_echo_verdict(ok: bool) -> None:
+    click.secho("reproduced" if ok else "not reproduced", fg="green" if ok else "red")
 
 
-def _pkghash_latest(repo_url: str, package: str) -> tuple[str, str] | None:
-    import xml.etree.ElementTree as ET
-
-    import rpm
-
-    try:
-        from . import planner as P
-    except ImportError:
-        import planner as P
-
-    ns = "http://linux.duke.edu/metadata/common"
-    rpm_ns = "http://linux.duke.edu/metadata/rpm"
-    root = ET.fromstring(P._fetch(repo_url.rstrip("/") + "/repodata/repomd.xml"))
-    primary = next((d for d in root.findall("{http://linux.duke.edu/metadata/repo}data") if d.get("type") == "primary"), None)
-    if primary is None:
-        raise click.ClickException("no primary metadata at " + repo_url)
-    href = primary.find("{http://linux.duke.edu/metadata/repo}location").get("href")
-    best = None
-    with tempfile.TemporaryDirectory(prefix="orbscli-pkghash-") as folder:
-        stream, process = P._open_primary(P._fetch(repo_url.rstrip("/") + "/" + href, 600), href, folder)
-        try:
-            for _event, element in ET.iterparse(stream, events=("end",)):
-                if element.tag != "{%s}package" % ns:
-                    continue
-                name = element.findtext("{%s}name" % ns) or ""
-                version = element.find("{%s}version" % ns)
-                loc = element.find("{%s}location" % ns)
-                arch = element.findtext("{%s}arch" % ns) or ""
-                fmt = element.find("{%s}format" % ns)
-                src_name = ""
-                if fmt is not None:
-                    src_name = _sourcerpm_to_name(fmt.findtext("{%s}sourcerpm" % rpm_ns) or "")
-                if (
-                    version is not None
-                    and loc is not None
-                    and loc.get("href")
-                    and (name == package or src_name == package)
-                ):
-                    evr = (version.get("epoch") or "0", version.get("ver") or "", version.get("rel") or "")
-                    score = _pkghash_name_score(package, name)
-                    if best is None or rpm.labelCompare(evr, best[0]) > 0 or (
-                        rpm.labelCompare(evr, best[0]) == 0 and score > best[3]
-                    ):
-                        label = "%s-%s-%s.%s" % (name, evr[1], evr[2], arch)
-                        if evr[0] not in ("0", ""):
-                            label = "%s:%s" % (evr[0], label)
-                        best = (evr, label, loc.get("href"), score)
-                element.clear()
-        finally:
-            stream.close()
-            if process is not None:
-                process.wait()
-    if best is None:
-        return None
-    return best[1], urljoin(repo_url.rstrip("/") + "/", best[2])
+def _pkghash_jobs(package: str, release_ref: str, tag: str, arches: list[str]) -> list[dict[str, Any]]:
+    token = require_auth(get_token())
+    api = get_api_url()
+    release_id = resolve_release_id(api, token, release_ref)
+    want = set(arches)
+    found: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    offset = 0
+    while True:
+        out = http_json(
+            "GET", api, "/api/builds", token=token,
+            params={
+                "release_id": release_id,
+                "search": package,
+                "status": "success",
+                "limit": 100,
+                "offset": offset,
+            },
+        )
+        items = out.get("items") or []
+        for job in items:
+            if job.get("package_name") != package:
+                continue
+            if (job.get("architecture") or "") not in want:
+                continue
+            if tag not in ((job.get("branch") or ""), (job.get("side_tag_name") or "")):
+                continue
+            job_id = int(job.get("id") or 0)
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+            found.append(job)
+        total = out.get("total")
+        offset += len(items)
+        if not items or (isinstance(total, int) and offset >= total):
+            break
+    found.sort(key=lambda job: (job.get("completed_at") or "", int(job.get("id") or 0)), reverse=True)
+    return found
 
 
-def _pkghash_fetch(url: str) -> str:
-    import hashlib
-    from urllib.request import Request, urlopen
+def _pkghash_attempts(job_id: int) -> list[dict[str, Any]]:
+    token = get_token()
+    api = get_api_url()
+    attempts = http_json("GET", api, "/api/builds/jobs/%s/attempts" % job_id, token=token)
+    found: list[dict[str, Any]] = []
+    for row in attempts:
+        if not isinstance(row, dict) or row.get("status") != "success":
+            continue
+        arts = http_json("GET", api, "/api/builds/attempts/%s/artifacts" % row["id"], token=token)
+        rpms: dict[str, str] = {}
+        for art in arts:
+            name = art.get("filename") or ""
+            if name.endswith(".rpm"):
+                rpms[name] = art.get("checksum_sha256") or ""
+        if not rpms:
+            continue
+        found.append({
+            "job_id": job_id,
+            "attempt_number": int(row.get("attempt_number") or 0),
+            "finished_at": row.get("finished_at") or row.get("created_at") or "",
+            "rpms": rpms,
+        })
+    found.sort(key=lambda item: (item["finished_at"], item["attempt_number"]), reverse=True)
+    return found
 
-    digest = hashlib.sha256()
-    req = Request(url, headers={"User-Agent": "orbscli", "Cache-Control": "no-cache"})
-    with urlopen(req, timeout=600) as response:
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+
+def _pkghash_pair_label(newer: dict[str, Any], older: dict[str, Any]) -> str:
+    if newer["job_id"] == older["job_id"]:
+        return "%s attempt %s vs attempt %s" % (
+            newer["job_id"], newer["attempt_number"], older["attempt_number"],
+        )
+    return "%s attempt %s vs %s attempt %s" % (
+        newer["job_id"], newer["attempt_number"], older["job_id"], older["attempt_number"],
+    )
 
 
-@cli.command("pkghash", short_help="Compare a published rpm hash")
+@cli.command("pkghash", short_help="Compare two builds of a package")
 @click.argument("package")
 @click.option("--release", "release_ref", required=True)
 @click.option("--tag", envvar="ORBSCLI_REPO_BRANCH", default="stable", show_default=True)
 @click.option("--arch", "repo_arch", default="x86_64,aarch64", show_default=True)
 @click.option("--repo-base", envvar="ORBSCLI_REPO_BASE", default="https://repo-us.oreonhq.com", show_default=True)
 def cmd_pkghash(package: str, release_ref: str, tag: str, repo_arch: str, repo_base: str) -> None:
-    """Download the latest published rpm twice and compare sha256."""
+    """Compare rpm sha256 from the two newest successful attempts."""
+    del repo_base
     arches = _parse_repo_arches(repo_arch)
-    failed = False
-    for arch in arches:
-        repo_url = _repo_url(repo_base, release_ref, tag, arch)
-        try:
-            found = _pkghash_latest(repo_url, package)
-        except Exception as exc:
-            click.echo("%s %s lookup failed %s" % (package, arch, exc), err=True)
-            failed = True
+    jobs = _pkghash_jobs(package, release_ref, tag, arches)
+    problems: list[tuple[str, str]] = []
+    for index, arch in enumerate(arches):
+        if index:
+            click.echo("")
+        arch_jobs = [job for job in jobs if (job.get("architecture") or "") == arch]
+        click.echo("%s  " % arch, nl=False)
+        picked: list[dict[str, Any]] = []
+        for job in arch_jobs:
+            picked.extend(_pkghash_attempts(int(job.get("id") or 0)))
+            if len(picked) >= 2:
+                break
+        picked.sort(key=lambda item: (item["finished_at"], item["job_id"], item["attempt_number"]), reverse=True)
+        if len(picked) < 2:
+            _pkghash_echo_verdict(False)
+            if picked:
+                one = picked[0]
+                click.echo("%s attempt %s" % (one["job_id"], one["attempt_number"]))
+                click.echo("only one build")
+                problems.append((arch, "only one build"))
+            elif arch_jobs:
+                click.echo("%s" % arch_jobs[0].get("id"))
+                click.echo("only one build")
+                problems.append((arch, "only one build"))
+            else:
+                click.echo("no build")
+                problems.append((arch, "no build"))
             continue
-        if not found:
-            click.echo("%s %s not in %s" % (package, arch, repo_url), err=True)
-            failed = True
-            continue
-        label, rpm_url = found
-        click.echo("%s" % label)
-        click.echo(rpm_url)
-        try:
-            first = _pkghash_fetch(rpm_url)
-            second = _pkghash_fetch(rpm_url)
-        except Exception as exc:
-            click.echo("download failed %s" % exc, err=True)
-            failed = True
-            continue
-        click.echo("first  %s" % first)
-        click.echo("second %s" % second)
-        if first == second:
-            click.echo("match")
-        else:
-            click.echo("mismatch")
-            failed = True
-    if failed:
+        newer = picked[0]
+        older = picked[1]
+        new_rpms = newer["rpms"]
+        old_rpms = older["rpms"]
+        shared = sorted(set(new_rpms) & set(old_rpms))
+        differ = [name for name in shared if new_rpms[name] != old_rpms[name] or not new_rpms[name]]
+        only_new = sorted(set(new_rpms) - set(old_rpms))
+        ok = bool(shared) and not differ and not only_new
+        _pkghash_echo_verdict(ok)
+        click.echo(_pkghash_pair_label(newer, older))
+        for name in shared:
+            left = new_rpms[name] or "missing"
+            right = old_rpms[name] or "missing"
+            click.echo(name)
+            if left == right:
+                click.echo("  %s" % left)
+            else:
+                click.echo("  %s vs %s" % (left, right))
+        for name in only_new:
+            click.echo(name)
+            click.echo("  %s vs missing" % (new_rpms[name] or "missing"))
+        if not ok:
+            if not shared:
+                problems.append((arch, "builds do not share rpms"))
+            else:
+                problems.append((arch, "%d differ" % (len(differ) + len(only_new))))
+    click.echo("")
+    click.echo("%s  " % package, nl=False)
+    _pkghash_echo_verdict(not problems)
+    for arch, reason in problems:
+        click.echo("  %s  %s" % (arch, reason))
+    if problems:
         sys.exit(1)
 
 

@@ -14,6 +14,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 import click
@@ -41,7 +42,7 @@ def gate_expand(tool, arches, path, new_text, wanted):
         (target / (folder.name + ".spec")).write_text(new_text, encoding="utf-8")
         got = {}
         for arch_name in arches:
-            lines = tool.run(arch_name, target / (folder.name + ".spec"), ["-q", "--buildrequires"])
+            lines = tool.query(arch_name, target / (folder.name + ".spec"), "buildrequires")
             got[arch_name] = {line.strip() for line in lines.splitlines() if line.strip()}
         for arch_name, items in wanted.items():
             if got[arch_name] != items:
@@ -65,6 +66,9 @@ class Context:
                  repo_branch=""):
         self.cli = cli
         self.release = release
+        self.side_tag = side_tag
+        self._jobs = None
+        self._plan_groups = {}
         self.repo_base = repo_base
         self.arches = arches
         self.jobs = jobs
@@ -107,8 +111,62 @@ class Context:
             click.echo(message, err=True)
 
     def planner(self, dynamic=True):
-        return P.Planner(self.tool, self.specs, self.repos, self.arches, dynamic, self.jobs, self.say,
-                         buildroot=self.buildroot)
+        planner = P.Planner(self.tool, self.specs, self.repos, self.arches, dynamic, self.jobs, self.say,
+                            buildroot=self.buildroot)
+        if self.side_tag:
+            planner.history = self.build_history
+        return planner
+
+    def _side_tag_jobs(self):
+        if self._jobs is None:
+            api = self.cli.get_api_url()
+            token = self.cli.get_token()
+            _name, tag_id = self.cli._side_tag_info(api, self.side_tag)
+            if tag_id is None:
+                raise click.ClickException("side tag %s is unknown to the build service, its build history cannot be read" % self.side_tag)
+            jobs, offset = defaultdict(list), 0
+            while True:
+                page = self.cli.http_json("GET", api, "/api/builds", token=token,
+                                          params={"side_tag_id": tag_id, "status": "success", "limit": 500, "offset": offset})
+                items = page.get("items") or []
+                for item in items:
+                    jobs[item["package_name"]].append(item)
+                offset += len(items)
+                if not items or offset >= int(page.get("total") or 0):
+                    break
+            self._jobs = jobs
+        return self._jobs
+
+    def _groups_of_plan(self, plan_id):
+        if plan_id not in self._plan_groups:
+            status = self.cli.http_json("GET", self.cli.get_api_url(), "/api/builds/chain/%d/status" % plan_id,
+                                        token=self.cli.get_token())
+            self._plan_groups[plan_id] = status.get("groups") or []
+        return self._plan_groups[plan_id]
+
+    def build_history(self, name, arch):
+        """Successful side-tag builds of a package on one arch: when, in which chain, and whether the chain planned it as bootstrap."""
+        runs = []
+        for item in self._side_tag_jobs().get(name, ()):
+            if item.get("architecture") != arch:
+                continue
+            plan_id = item.get("rpmbuild_plan_id")
+            layer = item.get("rpmbuild_layer_index")
+            if plan_id is None or layer is None:
+                raise click.ClickException(
+                    "build job %s of %s has no chain or layer, so it cannot be classified as bootstrap or full" % (item.get("id"), name))
+            groups = self._groups_of_plan(int(plan_id))
+            later = any(name in group for group in groups[int(layer) + 1:])
+            created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")).timestamp()
+            runs.append({"job": item["id"], "plan": plan_id, "created": created, "bootstrap": later})
+        return runs
+
+
+def run_plan(planner, seeds):
+    try:
+        return planner.plan(seeds)
+    except P.HardStop as exc:
+        raise click.ClickException("chain generation stopped. " + str(exc))
 
 
 def buildroot_group():
@@ -525,6 +583,11 @@ def pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed,
         for group in (status.get("groups") or [])[current:]:
             names.extend(group)
         names = list(dict.fromkeys(names))
+        removed = [name for name in names if name not in ctx.names]
+        if removed:
+            click.echo("Chain %d names packages that are no longer in the tree, leaving out %s"
+                       % (chain_id, ", ".join(removed)), err=True)
+            names = [name for name in names if name in ctx.names]
         exact = True
     elif pushed:
         repo_root = Path(__file__).resolve().parent.parent
@@ -607,6 +670,7 @@ def _side_tag_built_names(cli, ctx, side_tag, names, jobs):
     if not repos or any(arch not in repos for arch in ctx.arches):
         return set()
     done = set()
+    ctx.specs.prefetch(sorted({P.show(name) for name in names}), jobs)
     for name in names:
         base = P.show(name)
         evr, rpm_name, error = ctx.specs.evr(base)
@@ -615,7 +679,8 @@ def _side_tag_built_names(cli, ctx, side_tag, names, jobs):
         ok = True
         for arch in ctx.arches:
             have = repos[arch].sources.get(rpm_name) or ()
-            if not any(P.evr_compare(tuple(evr), tuple(item)) <= 0 for item in have):
+            if not any(str(item[0]) == str(evr[0]) and item[1] == evr[1]
+                       and P.evr_compare(tuple(evr), tuple(item)) <= 0 for item in have):
                 ok = False
                 break
         if ok:
@@ -712,7 +777,20 @@ def register(cli_group, cli):
         ctx.say("Planning %d packages%s" % (
             len(seeds), " (exact selection)" if exact and not kw.get("also_bumped") else ""))
         planner = ctx.planner(dynamic=not kw["no_dynamic"])
-        plan = planner.plan(seeds)
+        plan = run_plan(planner, seeds)
+        missing_lines = []
+        requested_names = {P.show(name) for name in requested}
+        for name, reasons in plan.blocked.items():
+            if P.show(name) not in requested_names:
+                continue
+            for reason in reasons:
+                if ("nothing provides" in reason or "add the Provide" in reason
+                        or "not an in-tree spec" in reason or "published build lacks" in reason):
+                    missing_lines.append("%s: %s" % (P.show(name), reason))
+        if missing_lines:
+            raise click.ClickException(
+                "chain generation failed. these requirements are in the specs and nothing provides them. add a spec that provides them:\n"
+                + "\n".join(missing_lines))
         layers = plan.layers
         needs = {}
         if wanted:
@@ -720,14 +798,7 @@ def register(cli_group, cli):
         already_built = set()
         if kw.get("side_tag"):
             already_built = _side_tag_built_names(cli, ctx, kw["side_tag"], ctx.names, kw["jobs"])
-            keep = set()
-            for src in (plan.notes, getattr(plan, "fresh_notes", {}) or {}):
-                for name, note in src.items():
-                    text_note = note if isinstance(note, str) else " ".join(note)
-                    if "lacks provides" in text_note or "bootstrap form" in text_note or "spec changed after the last published build" in text_note:
-                        keep.add(P.show(name))
-            if keep:
-                already_built -= keep
+            already_built -= {P.show(name) for name in getattr(planner, "force", ())}
             if already_built:
                 layers = [[n for n in layer if P.show(n) not in already_built] for layer in layers]
                 layers = [layer for layer in layers if layer]
@@ -736,6 +807,8 @@ def register(cli_group, cli):
                     ctx.say(", ".join(sorted(already_built)))
         dropped = already_built
         text = P.chain_text(layers, plan.bootstrap)
+        if os.environ.get("ORBSCLI_DUMP_CHAIN"):
+            Path(os.environ["ORBSCLI_DUMP_CHAIN"]).write_text(text + "\n", encoding="utf-8")
         if kw["split_dir"]:
             folder = kw["split_dir"]
             folder.mkdir(parents=True, exist_ok=True)
@@ -813,10 +886,18 @@ def register(cli_group, cli):
                 if log_path:
                     more += " (full list: %s)" % log_path
             raise click.ClickException(
-                "Self-check failed: %d BuildRequires not provided by the repo, the side tag, or earlier layers: %s%s"
-                % (len(br_fail), "; ".join(shown), more))
+                "chain generation failed. these requirements are in the specs and nothing provides them yet. add a spec that provides them, or build the providing spec earlier: %s%s"
+                % ("; ".join(shown), more))
         click.echo("Self-check passed: every build's BuildRequires are provided by the repo, the side tag, or earlier layers (%d layers, %d builds)"
                    % (len(check_layers), sum(len(layer) for layer in check_layers)), err=True)
+        closure_fail = P.published_closure_failures(planner, check_layers, kw["jobs"])
+        if closure_fail:
+            lines = ["%s L%d %s: %s" % (name, layer, arch, item) for layer, name, arch, item in closure_fail]
+            raise click.ClickException(
+                "chain generation failed. a buildroot of the chain would install a published package whose own "
+                "requirements nothing provides, in %d case(s):\n  %s" % (len(lines), "\n  ".join(lines)))
+        click.echo("Self-check passed: every published package the chain's buildroots install has its requirements provided (%d builds)"
+                   % sum(len(layer) for layer in check_layers), err=True)
         if expand_bumped:
             if kw.get("drop_side_tag_built"):
                 in_chain += sorted(dropped)
@@ -1401,7 +1482,7 @@ def register(cli_group, cli):
         """Show or write the self switching bootstrap block for packages in cycles."""
         ctx = Context(cli, release, spec_root, repo_base, _arches(arch), side_tag, jobs, refresh, repo_branch=repo_branch)
         seeds, _, _ = pick_seeds(cli, ctx, packages_blob, packages_file, groups, chain_id, pushed)
-        plan = ctx.planner(dynamic=True).plan(seeds)
+        plan = run_plan(ctx.planner(dynamic=True), seeds)
         for name, args in sorted(plan.bootstrap.items()):
             have = P.has_switch(ctx.specs[name])
             click.echo("%s: %s%s" % (name, " ".join(args), " (has switch)" if have else ""))

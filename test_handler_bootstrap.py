@@ -32,11 +32,18 @@ class HandlerNeedsBootstrap(unittest.TestCase):
             repos = {"x86_64": Repo()}
             resolver = Resolver()
             handler_needs_bootstrap = P.Planner.handler_needs_bootstrap
+            with_dynamic = P.Planner.with_dynamic
+
+            def gated_dynamic(self, spec, arch):
+                return [], []
 
             def own_requirements(self, spec, extra=(), dynamic=None):
                 if extra:
                     return {"x86_64": ["make", "gcc"]}
                 return {"x86_64": ["make", "gcc", "java-25-openjdk-devel"]}
+
+            def bootstrap_changes(self, spec):
+                return True
 
         class Spec:
             name = "tzdata"

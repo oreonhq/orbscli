@@ -73,13 +73,16 @@ class SplitAhead(unittest.TestCase):
             def done(self, name, repos):
                 return False
 
+        edges = dict(edge_reqs)
+        store = Store(specs)
+
         class Fake:
             done = set()
             force = set()
             repos = {}
             bootstrap = {}
-            edge_reqs = edge_reqs
-            specs = Store(specs)
+            edge_reqs = edges
+            specs = store
             split_ahead = P.Planner.split_ahead
             force_bootstrap = P.Planner.force_bootstrap
             _boot_dep_ok = P.Planner._boot_dep_ok
@@ -377,7 +380,7 @@ class PublishedBootstrap(unittest.TestCase):
             repos = {"x86_64": Repo()}
             published_bootstrap = P.Planner.published_bootstrap
 
-            def _boot_records(self, spec, extra):
+            def _boot_records(self, spec, extra, arch=None):
                 names = ["glib2", "glib2-devel"] if extra else ["glib2", "glib2-devel", "glib2-doc"]
                 return [{"name": name} for name in names]
 

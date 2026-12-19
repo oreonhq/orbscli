@@ -527,25 +527,6 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(m.libtool_shared_library_sonames(source, {'libjulia'}),
                              {'libjulia': 'libjulia.so.1.13'})
 
-    def test_explicit_vcs_version_matches_build_environment(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'pyproject.toml').write_text('[build-system]\nrequires=["hatchling", "hatch-vcs"]\n[project]\nname="demo"\ndynamic=["version"]\n[tool.hatch.version]\nsource="vcs"\n')
-            _, project = m.python_metadata(source, '', default_environment(), scm_version='0.0.5')
-            self.assertEqual(project['version'], '0.0.5')
-            (source / 'pyproject.toml').unlink()
-            (source / 'setup.py').write_text('setup(name="demo", use_scm_version=True, setup_requires=["setuptools_scm"])\n')
-            _, project = m.python_metadata(source, '', default_environment(), scm_version='2.11.0')
-            self.assertEqual(project['version'], '2.11.0')
-
-    def test_setup_metadata_accepts_utf8_bom(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text(
-                '\ufeff#!/usr/bin/env python\nsetup(name="demo", version="1.2")\n')
-            self.assertEqual(m.setup_metadata(source)['name'], 'demo')
-            self.assertEqual(m.setup_metadata(source)['version'], '1.2')
-
     def test_dynamic_python_version_comes_from_declared_configure_template(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d)
@@ -608,42 +589,6 @@ class MetadataTests(unittest.TestCase):
         self.assertIn('python3dist(sphinx[test])', reqs[1])
         self.assertEqual(m.python_requirement('arm-tool; platform_machine == "x86_64"', environment), [])
         self.assertEqual(m.python_requirement('arm-tool; platform_machine == "aarch64"', environment), ['python3dist(arm-tool)'])
-
-    def test_setup_is_read_without_executing_it(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('raise RuntimeError("MUST NOT RUN")\nfrom setuptools import setup\ndeps=["sphinx>=7"]\nsetup(name="example",version="1",install_requires=deps,extras_require={"test":["pytest<9"]})\n')
-            reqs, project = m.python_metadata(source, '-x test', default_environment())
-            self.assertIn('python3dist(sphinx) >= 7', reqs)
-            self.assertIn('python3dist(pytest) < 9~~', reqs)
-            self.assertEqual(project['name'], 'example')
-
-    def test_setup_metadata_reads_json_and_requirement_file_without_execution(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / '_version.json').write_text('{"package_name":"ldap3","version":"2.9"}')
-            (source / 'requirements.txt').write_text('pyasn1>=0.4.6\n')
-            (source / 'setup.py').write_text(
-                'from json import load\n'
-                'version_dict = load(open("_version.json", "r"))\n'
-                'package_name = str(version_dict["package_name"])\n'
-                'version = str(version_dict["version"])\n'
-                'setup(name=package_name, version=version, '
-                'install_requires=[item.strip() for item in open("requirements.txt").readlines()])\n')
-            data = m.setup_metadata(source)
-            self.assertEqual(data['name'], 'ldap3')
-            self.assertEqual(data['version'], '2.9')
-            self.assertEqual(data['install_requires'], ['pyasn1>=0.4.6'])
-
-    def test_setup_metadata_iterates_declared_requirement_file_without_execution(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'requirements.txt').write_text('requests>=2.32\nurllib3<3\n')
-            (source / 'setup.py').write_text(
-                'dependencies = [line.strip() for line in open("requirements.txt")]\n'
-                'setup(name="demo", version="1.0", install_requires=dependencies)\n')
-            metadata = m.setup_metadata(source)
-            self.assertEqual(metadata['install_requires'], ['requests>=2.32', 'urllib3<3'])
 
     def test_python_extra_names_follow_normalization_rules(self):
         with tempfile.TemporaryDirectory() as d:
@@ -843,40 +788,6 @@ class MetadataTests(unittest.TestCase):
             self.assertNotIn('ansible-core', text)
             self.assertIn('black>=25', text)
 
-    def test_setup_version_is_read_from_its_declared_module(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'version.py').write_text('__version__ = "1.3.7"\n')
-            (source / 'setup.py').write_text('''import re
-with open("version.py") as f:
- data=f.read()
- match=re.search(r'__version__ = "([^"]+)"', data)
- VERSION=match.group(1)
-setup(name="demo",version=VERSION,extras_require={"test":["pytest"]})
-''')
-            data = m.setup_metadata(source)
-            self.assertEqual(data['version'], '1.3.7')
-            self.assertEqual(data['extras_require'], {'test': ['pytest']})
-
-    def test_setup_exec_reads_only_literal_metadata_from_declared_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'googleapiclient').mkdir()
-            (source / 'googleapiclient/version.py').write_text(
-                '__version__ = "2.192.0"\nraise RuntimeError("must not execute")\n')
-            (source / 'setup.py').write_text('''import os
-package_root = os.path.abspath(os.path.dirname(__file__))
-version = {}
-with open(os.path.join(package_root, "googleapiclient/version.py")) as fp:
-    exec(fp.read(), version)
-setup(name="google-api-python-client", version=version["__version__"],
-      install_requires=["httplib2>=0.19.0,<1.0.0", "google-auth>=1.32.0,<3.0.0"])
-''')
-            data = m.setup_metadata(source)
-            self.assertEqual(data['version'], '2.192.0')
-            self.assertEqual(data['install_requires'], ['httplib2>=0.19.0,<1.0.0',
-                                                        'google-auth>=1.32.0,<3.0.0'])
-
     def test_setup_cfg_version_attribute_uses_src_package_layout(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d)
@@ -885,70 +796,6 @@ setup(name="google-api-python-client", version=version["__version__"],
             (source / 'setup.cfg').write_text('[metadata]\nname=flake8\nversion=attr: flake8.__version__\n'
                                                '[options]\npackage_dir =\n    =src\n')
             self.assertEqual(m.setup_metadata(source)['version'], '7.3.0')
-
-    def test_setup_version_follows_local_imports_without_execution(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'demo').mkdir()
-            (source / 'demo/__init__.py').write_text('from .version import __version__\n')
-            (source / 'demo/version.py').write_text('__version__ = "2.3"\nraise RuntimeError("must not execute")\n')
-            (source / 'setup.py').write_text('def build():\n from demo import __version__ as version\n setup(name="demo", version=version)\n')
-            self.assertEqual(m.setup_metadata(source)['version'], '2.3')
-
-    def test_setup_version_follows_imported_module_attribute_without_execution(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'version.py').write_text('strictversion = "1.3.2"\nraise RuntimeError("must not execute")\n')
-            (source / 'setup.py').write_text('def get_version():\n import version\n return version.strictversion\n'
-                                             '__version__ = get_version()\nsetup(name="demo", version=__version__)\n')
-            self.assertEqual(m.setup_metadata(source)['version'], '1.3.2')
-
-    def test_unresolvable_dynamic_version_does_not_hide_declared_dependencies(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('def get_version():\n return generated.version\n'
-                                             'setup(name="demo", version=get_version(), install_requires=["numpy"])\n')
-            metadata = m.setup_metadata(source)
-            self.assertNotIn('version', metadata)
-            self.assertEqual(metadata['install_requires'], ['numpy'])
-
-    def test_mutated_setup_dependencies_are_not_treated_as_empty(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('deps=[]\ndeps.append("required-package")\nsetup(name="demo",install_requires=deps)\n')
-            with self.assertRaisesRegex(m.SourceMetadataError, 'Mutated setup dependency'):
-                m.setup_metadata(source)
-
-    def test_conditional_setup_dependency_append_does_not_affect_other_build_variants(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('requirements = ["numpy"]\n'
-                                             'if platform_enabled():\n requirements.append("mpi4py >= 4")\n'
-                                             'setup(name="demo", version="1", install_requires=requirements)\n')
-            self.assertEqual(m.setup_metadata(source)['install_requires'], ['numpy'])
-
-    def test_conditional_setup_keyword_mapping_without_dependency_fields(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text(
-                'try:\n import setuptools\nexcept ImportError:\n'
-                ' extra = {"scripts": ["bin/demo"]}\nelse:\n'
-                ' extra = {"entry_points": {"console_scripts": ["demo = pkg:main"]}}\n'
-                'setup(name="demo", version="1", **extra)\n')
-            self.assertEqual(m.setup_metadata(source)['version'], '1')
-
-    def test_setup_static_python_version_dependencies(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('import sys\nrequires = []\n'
-                'if sys.version_info[0] >= 3 and sys.version_info[1] >= 8:\n requires.append("distro")\n'
-                'if sys.version_info[0] >= 3 and sys.version_info[1] >= 13:\n requires.append("passlib")\n'
-                'setup(name="demo", version="1", install_requires=requires)\n')
-            env = default_environment()
-            env['python_full_version'] = '3.12.0'
-            self.assertEqual(m.setup_metadata(source, env)['install_requires'], ['distro'])
-            env['python_full_version'] = '3.13.0'
-            self.assertEqual(m.setup_metadata(source, env)['install_requires'], ['distro', 'passlib'])
 
     def test_setup_extra_accepts_single_dependency_string(self):
         with tempfile.TemporaryDirectory() as d:
@@ -968,16 +815,6 @@ setup(name="google-api-python-client", version=version["__version__"],
                 'setup(name="demo", version="1", install_requires=INSTALL_REQUIRES)\n')
             self.assertEqual(m.setup_metadata(source)['install_requires'], ['pytest>=8'])
 
-    def test_setup_dependency_uses_tuple_python_version_condition(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('import sys\n'
-                'OLD_PYTHON = sys.version_info < (2, 7)\n'
-                'setup(name="demo", version="1", install_requires=["argparse"] if OLD_PYTHON else [])\n')
-            env = default_environment()
-            env['python_full_version'] = '3.14.0'
-            self.assertEqual(m.setup_metadata(source, env)['install_requires'], [])
-
     def test_python_binary_provides_are_read_from_verified_project_metadata(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d)
@@ -988,15 +825,6 @@ setup(name="google-api-python-client", version=version["__version__"],
             self.assertIn('python3dist(numexpr) = 2.14.2', binaries[0]['provides'])
             self.assertEqual(binaries[1]['provides'], [])
 
-    def test_setup_ignores_only_proven_non_dependency_mapping_keys(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d)
-            (source / 'setup.py').write_text('options = {}\noptions["package_data"] = {"demo": ["*.txt"]}\nmore = {}\nmore["zip_safe"] = False\noptions.update(more)\nsetup(name="demo", version="1", **options)\n')
-            self.assertEqual(m.setup_metadata(source)['name'], 'demo')
-            (source / 'setup.py').write_text('options = {}\noptions["install_requires"] = ["hidden"]\nsetup(name="demo", version="1", **options)\n')
-            with self.assertRaisesRegex(m.SourceMetadataError, 'Mutated setup dependency'):
-                m.setup_metadata(source)
-
     def test_download_failure_has_no_alternate_or_retry(self):
         with tempfile.TemporaryDirectory() as d:
             spec = Path(d) / 'demo.spec'
@@ -1005,6 +833,70 @@ setup(name="google-api-python-client", version=version["__version__"],
                 with self.assertRaises(m.SourceMetadataError):
                     m.source_tree(o, spec, 'Source0: https://github.com/a/b/archive/v1.tar.gz\n', Path(d))
             self.assertEqual(fetch.call_count, 1)
+
+
+class SetupMetadataTests(unittest.TestCase):
+    def source(self, files):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        return root
+
+    def test_computed_dependencies_come_from_running_setup(self):
+        root = self.source({'setup.py': 'from setuptools import setup\n'
+                            'deps = []\ndeps.append("required")\n'
+                            'setup(name="demo", version="1", install_requires=deps)\n'})
+        self.assertEqual(m.setup_metadata(root)['install_requires'], ['required'])
+
+    def test_version_attribute_in_src_layout(self):
+        root = self.source({
+            'setup.py': 'from setuptools import setup\nsetup()\n',
+            'setup.cfg': '[metadata]\nname = demo\nversion = attr: demo.VERSION\n'
+                         '[options]\npackage_dir =\n    =src\npackages = find:\n'
+                         '[options.packages.find]\nwhere = src\n',
+            'src/demo/__init__.py': 'VERSION = "3.4"\n'})
+        found = m.setup_metadata(root)
+        self.assertEqual((found['name'], found['version']), ('demo', '3.4'))
+
+    def test_target_python_version_is_honoured(self):
+        root = self.source({'setup.py': 'import sys\nfrom setuptools import setup\n'
+                            'req = ["old"] if sys.version_info < (3, 13) else ["new"]\n'
+                            'setup(name="demo", version="1", install_requires=req)\n'})
+        env = default_environment()
+        env['python_full_version'] = '3.12.0'
+        self.assertEqual(m.setup_metadata(root, env)['install_requires'], ['old'])
+        env['python_full_version'] = '3.13.1'
+        self.assertEqual(m.setup_metadata(root, env)['install_requires'], ['new'])
+
+    def test_target_architecture_is_honoured(self):
+        root = self.source({'setup.py': 'import platform\nfrom setuptools import setup\n'
+                            'req = ["arm"] if platform.machine() == "aarch64" else ["other"]\n'
+                            'setup(name="demo", version="1", install_requires=req)\n'})
+        self.assertEqual(m.setup_metadata(root, {'platform_machine': 'aarch64'})['install_requires'], ['arm'])
+        self.assertEqual(m.setup_metadata(root, {'platform_machine': 'x86_64'})['install_requires'], ['other'])
+
+    def test_setup_requires_are_reported_without_fetching(self):
+        root = self.source({'setup.py': 'from setuptools import setup\n'
+                            'setup(name="demo", version="1", setup_requires=["wheel"])\n'})
+        self.assertEqual(m.setup_metadata(root)['setup_requires'], ['wheel'])
+
+    def test_failure_names_the_error(self):
+        root = self.source({'setup.py': 'raise RuntimeError("broken")\n'})
+        with self.assertRaisesRegex(m.SourceMetadataError, 'broken'):
+            m.setup_metadata(root)
+
+    def test_no_network_inside_the_sandbox(self):
+        root = self.source({'setup.py': 'import socket\nfrom setuptools import setup\n'
+                            'try:\n socket.create_connection(("1.1.1.1", 80), 2)\n online = ["online"]\n'
+                            'except OSError:\n online = []\n'
+                            'setup(name="demo", version="1", install_requires=online)\n'})
+        self.assertEqual(m.setup_metadata(root)['install_requires'], [])
+
+    def test_project_without_setup_files_has_no_metadata(self):
+        self.assertEqual(m.setup_metadata(self.source({'README': 'x'})), {})
 
 
 if __name__ == '__main__':
