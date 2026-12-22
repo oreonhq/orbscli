@@ -6113,7 +6113,7 @@ def _nvchecker_guess_entry(pkg: str, text: str) -> dict[str, Any] | None:
             return {
                 "source": "regex",
                 "url": "https://cdn.kernel.org/pub/linux/kernel/%s/" % series,
-                "regex": r"linux-(\d+\.\d+\.\d+)\.tar\.xz",
+                "regex": r"linux-(\d+\.\d+(?:\.\d+)?)\.tar\.xz",
             }
     if pkg == "kernel" or any(
         re.search(r"(?i)/linux/kernel/v\d+\.x/linux-", u) for u in urls
