@@ -874,9 +874,10 @@ class Tooling:
                    "--define", "dist .or11", "--define", "_tmppath " + self.tmp,
                    "--define", "_sourcedir " + str(Path(spec).parent),
                    "--define", "oreon_bootstrap %{nil}",
-                   "--define", "oreon_bootstrap_probe 1", *extra]
+                   "--define", "oreon_bootstrap_probe 1"]
         for load in self.loads:
             command += ["--load", self.lua_fixed(load)]
+        command += list(extra)
         if self.brs_of is not None:
             seen = set(self.loads)
             for item in self.brs_of(Path(spec).parent.name):

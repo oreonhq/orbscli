@@ -3848,6 +3848,17 @@ def _rich_if_skip(line: str, satisfied: set[str] | None) -> bool:
 
 def _distro_macro_loads(spec_root: Path, tmp: Path) -> list[str]:
     loads: list[str] = []
+    rpm_config = spec_root / "oreon-rpm-config"
+    base_macros = (rpm_config / "macros").resolve()
+    if base_macros.is_file():
+        loads.append(str(base_macros))
+    if rpm_config.is_dir():
+        for path in sorted(rpm_config.glob("macros.*")):
+            if path.is_file() and path.suffix != ".in":
+                loads.append(str(path.resolve()))
+    oreon_macros = (spec_root / "oreon-rpm-macros" / "macros.oreon").resolve()
+    if oreon_macros.is_file():
+        loads.append(str(oreon_macros))
     rel = spec_root / "oreon-release" / "oreon-release.spec"
     if rel.is_file():
         try:
@@ -3863,11 +3874,24 @@ def _distro_macro_loads(spec_root: Path, tmp: Path) -> list[str]:
     stub.write_text("%oreon_bootstrap %{nil}\n", encoding="utf-8")
     loads.append(str(stub.resolve()))
     for relpath in (
+        "cmake/macros.aaa-cmake-srpm",
+        "filesystem/macros.filesystem",
+        "forge-srpm-macros/macros.forge",
+        "java-srpm-macros/macros.java-srpm",
+        "kernel-srpm-macros/macros.kernel-srpm",
+        "kernel-srpm-macros/macros.kmp",
+        "lua-srpm-macros/macros.lua-srpm",
+        "ocaml-srpm-macros/macros.ocaml-srpm",
+        "openblas-srpm-macros/macros.openblas-srpm",
         "perl-srpm-macros/macros.perl-srpm",
         "perl/macros.perl",
+        "pyproject-srpm-macros/macros.aaa-pyproject-srpm",
         "python-srpm-macros/macros.python-srpm",
         "python-rpm-macros/macros.python",
         "python-rpm-macros/macros.python3",
+        "qt6-srpm-macros/macros.qt6-srpm",
+        "rust-srpm-macros/macros.rust",
+        "rust-srpm-macros/macros.rust-srpm",
         "ghc-srpm-macros/macros.ghc-srpm",
         "ghc-rpm-macros/macros.ghc-extra",
         "ghc-rpm-macros/macros.ghc",
