@@ -1989,11 +1989,24 @@ def nvr_is_published(planner, name):
     return published(spec, repos)
 
 
+def source_evrs(repo, rpm_name, binaries=()):
+    have = set(repo.sources.get(rpm_name, ()))
+    if have:
+        return have
+    found = set()
+    for binary in binaries:
+        source = repo.binaries.get(binary)
+        if source and source == binary:
+            found.update(repo.sources.get(source, ()))
+    return found
+
+
 def published(spec, repos):
     if spec.error or spec.evr is None:
         return False
+    binaries = [item.get("name") for item in spec.binaries or ()]
     for arch in spec.arches:
-        if tuple(spec.evr) not in repos[arch].sources.get(spec.rpm_name or spec.name, ()):
+        if tuple(spec.evr) not in source_evrs(repos[arch], spec.rpm_name or spec.name, binaries):
             return False
     return True
 

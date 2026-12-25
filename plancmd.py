@@ -679,6 +679,8 @@ def _side_tag_built_names(cli, ctx, side_tag, names, jobs):
         ok = True
         for arch in ctx.arches:
             have = repos[arch].sources.get(rpm_name) or ()
+            if not have:
+                have = P.source_evrs(repos[arch], rpm_name, ctx.specs.binary_names(base, arch))
             if not any(str(item[0]) == str(evr[0]) and item[1] == evr[1]
                        and P.evr_compare(tuple(evr), tuple(item)) <= 0 for item in have):
                 ok = False
@@ -694,6 +696,8 @@ def published_order(specs, repos, arches, name):
     if error or evr is None:
         return None
     have = [item for arch in arches for item in repos[arch].sources.get(rpm_name, ())]
+    if not have and hasattr(specs, "binary_names"):
+        have = [item for arch in arches for item in P.source_evrs(repos[arch], rpm_name, specs.binary_names(name, arch))]
     if not have:
         return None
     return 1 if all(P.evr_compare(tuple(evr), tuple(item)) > 0 for item in have) else 0
@@ -991,6 +995,8 @@ def register(cli_group, cli):
                 state = "current"
             else:
                 have = ctx.repos[seen_first].sources.get(rpm_name)
+                if not have:
+                    have = P.source_evrs(ctx.repos[seen_first], rpm_name, ctx.specs.binary_names(name, seen_first))
                 if not have:
                     state = "unbuilt new"
                 else:

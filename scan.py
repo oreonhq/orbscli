@@ -426,6 +426,29 @@ class SpecStore:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             list(pool.map(self.evr, todo))
 
+    def binary_names(self, name, arch):
+        key = (name, arch)
+        cached = getattr(self, "_binary_names", None)
+        if cached is None:
+            self._binary_names = {}
+            cached = self._binary_names
+        if key in cached:
+            return cached[key]
+        path = Path(self.light[name].path)
+        names = []
+        try:
+            out = self.tool.query(arch, path, "binaries", P._FMT)
+        except (P.PlanError, OSError, ValueError):
+            out = ""
+        for record in out.split(""):
+            if not record.strip():
+                continue
+            head = record.partition("")[0].strip().split("	")
+            if head and head[0] and head[0] not in names:
+                names.append(head[0])
+        cached[key] = names
+        return names
+
     def done(self, name, repos):
         full = self.full.get(name)
         if full is not None:
@@ -435,4 +458,9 @@ class SpecStore:
             return False
         head = self.quick[name][3]
         arches = [arch for arch in self.arches if P.arch_ok(arch, head[2], head[3])] or self.arches
-        return all(evr in repos[arch].sources.get(rpm_name, ()) for arch in arches)
+        if all(evr in repos[arch].sources.get(rpm_name, ()) for arch in arches):
+            return True
+        for arch in arches:
+            if evr not in P.source_evrs(repos[arch], rpm_name, self.binary_names(name, arch)):
+                return False
+        return True
