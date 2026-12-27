@@ -1724,11 +1724,14 @@ class Resolver:
         if not bins:
             return False
         if getattr(repo, "_base_modules", None) is None:
-            interp = {"python(abi)"} | {entry[2] for entry in repo.provides.get("python(abi)", ()) if len(entry) > 2}
+            interp_bins = {entry[2] for entry in repo.provides.get("python(abi)", ()) if len(entry) > 2}
+            interp_sources = {repo.binaries.get(binary) for binary in interp_bins} - {None}
+            interp = {"python(abi)"} | interp_bins
             modules = {entry[2] for key, entries in repo.provides.items()
                        if _PYDIST.match(key) for entry in entries if len(entry) > 2}
             modules |= {binary for binary in bins
                         if any(item[0] in interp for item in repo.requires.get(binary, ()))}
+            modules = {binary for binary in modules if repo.binaries.get(binary) not in interp_sources}
             repo._base_modules = modules & bins
         bins = repo._base_modules
         entries = repo_entries(repo, name, op, want)

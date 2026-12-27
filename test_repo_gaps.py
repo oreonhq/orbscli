@@ -269,6 +269,26 @@ class IsaScanProvides(unittest.TestCase):
         self.assertNotIn("libcmocka-devel", names)
 
 
+class BaseOnlyModules(unittest.TestCase):
+    def test_interpreter_subpackages_are_not_base_only_modules(self):
+        repo = P.Repo()
+        repo.binaries = {
+            "python3": "python3.15",
+            "python3-devel": "python3.15",
+            "python3-foo": "python-foo",
+        }
+        repo.base_bins = {"python3", "python3-devel", "python3-foo"}
+        repo.provides["python(abi)"] = [("=", ("0", "3.15", ""), "python3")]
+        repo.provides["python3-devel"] = [("=", ("0", "3.15.2", "2.or11"), "python3-devel")]
+        repo.provides["python3-foo"] = [("=", ("0", "1.0", "1.or11"), "python3-foo")]
+        repo.provides["python3.15dist(foo)"] = [("=", ("0", "1.0", ""), "python3-foo")]
+        repo.requires["python3-devel"] = [("python3", "=", ("0", "3.15.2", "2.or11"))]
+        repo.requires["python3-foo"] = [("python(abi)", "=", ("0", "3.15", ""))]
+        resolver = P.Resolver({}, {"x86_64": repo}, ["x86_64"])
+        self.assertFalse(resolver.base_only(repo, "python3-devel", None, None))
+        self.assertTrue(resolver.base_only(repo, "python3-foo", None, None))
+
+
 if __name__ == "__main__":
     unittest.main()
 
