@@ -1336,6 +1336,7 @@ class Resolver:
                 for module_key in (prefix + inner + ")", prefix + inner.lower() + ")"):
                     for source, _have_op, _have in self.table.get(module_key, ()):
                         claimed.add(source)
+            near = set(found)
             for source, patterns in self.globs.items():
                 if claimed and source not in claimed:
                     continue
@@ -1349,6 +1350,12 @@ class Resolver:
                         continue
                     if provide_holds((have_op, have), op, want):
                         found.add(source)
+            if len(found - near) > 1:
+                owners = {repo.binaries.get(entry[2]) for repo in self.repos.values() if repo is not None
+                          for entry in repo.provides.get(name, ()) if len(entry) > 2}
+                known = (found - near) & owners
+                if known:
+                    found = near | known
             if not found:
                 for module_key in (other + inner + ")", other + inner.lower() + ")"):
                     for source, have_op, have in self.table.get(module_key, ()):

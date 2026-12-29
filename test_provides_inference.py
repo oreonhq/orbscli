@@ -46,6 +46,18 @@ class ModuleGlobs(unittest.TestCase):
         self.assertEqual(resolver.spec_providers("cmake(Qt6Core)", None, None), {"qt6-qtbase"})
         self.assertEqual(resolver.spec_providers("pkgconfig(Qt6Core)", None, None), {"qt6-qtbase"})
 
+    def test_published_owner_outranks_other_glob_guesses(self):
+        glvnd = _BinSpec("libglvnd", [], ["glob:pkgconfig(gl*)@libglvnd-devel"])
+        glycin = _BinSpec("glycin", [], ["glob:pkgconfig(*)@glycin-devel"])
+        repo = type("R", (), {})()
+        repo.provides = {"pkgconfig(gl)": [("=", ("0", "1.7.0", ""), "libglvnd-devel")]}
+        repo.binaries = {"libglvnd-devel": "libglvnd"}
+        repo.requires = {}
+        specs = {"libglvnd": glvnd, "glycin": glycin}
+        self.assertEqual(P.Resolver(specs, {}, ["x86_64"]).spec_providers("pkgconfig(gl)", None, None), {"libglvnd", "glycin"})
+        resolver = P.Resolver(specs, {"x86_64": repo}, ["x86_64"])
+        self.assertEqual(resolver.spec_providers("pkgconfig(gl)", None, None), {"libglvnd"})
+
 
 class FilesProvides(unittest.TestCase):
     def test_qt6_cmake_glob_yields_prefix_glob(self):
