@@ -288,6 +288,8 @@ class Repo:
         self.build_times = {}
         self.base = False
         self.base_bins = set()
+        self.builds = {}
+        self.linked = []
 
     def satisfies(self, name, op, want):
         entries = self.provides.get(name)
@@ -308,6 +310,21 @@ _NS = {"c": "http://linux.duke.edu/metadata/common", "r": "http://linux.duke.edu
        "m": "http://linux.duke.edu/metadata/repo"}
 _SRC = re.compile(r"^(.+)-([^-]+)-([^-]+)\.src\.rpm$")
 _FLAGS = {"EQ": "=", "GE": ">=", "LE": "<=", "GT": ">", "LT": "<"}
+
+
+SONAME = re.compile(r"^([^/\s()*]+?)\.so\.([0-9][0-9A-Za-z.~_+-]*)\(\)(\(64bit\))?(?:\([^()]+\))?$")
+
+
+_RICH_IF = re.compile(r"^\((\S+) if \S+\)$")
+
+
+def is_soname(cap):
+    return bool(cap) and ".so." in cap and ".debug(" not in cap and SONAME.match(cap) is not None
+
+
+def soname_base(cap):
+    m = SONAME.match(cap)
+    return "%s.so.%s()%s" % (m[1], m[2], m[3] or "")
 
 
 def _fetch(url, timeout=120):
@@ -357,10 +374,15 @@ def parse_primary(stream):
         built = int(stamp.get("file") or 0) if stamp is not None else 0
         fmt = element.find(tag("c", "format"))
         source = None
+        given, used = [], []
         if fmt is not None:
             srpm = fmt.findtext(tag("r", "sourcerpm")) or ""
             found = _SRC.match(srpm)
             source = keep(found.group(1)) if found else name
+            build = (source, found.group(2), found.group(3)) if found else (source, evr[1], evr[2])
+            exact = build[1:] == evr[1:]
+            if exact or build not in repo.builds:
+                repo.builds[build] = evr[0]
             repo.sources.setdefault(source, set()).add(evr)
             key = (source, evr)
             if built > repo.build_times.get(key, 0):
@@ -372,6 +394,8 @@ def parse_primary(stream):
                     flag = _FLAGS.get(entry.get("flags") or "")
                     have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
                     repo.provides.setdefault(provided, []).append((flag, have, name))
+                    if is_soname(provided):
+                        given.append(keep(soname_base(provided)))
             gone = fmt.find(tag("r", "obsoletes"))
             if gone is not None:
                 for entry in gone.findall(tag("r", "entry")):
@@ -386,10 +410,18 @@ def parse_primary(stream):
                     flag = _FLAGS.get(entry.get("flags") or "")
                     have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
                     repo.requires.setdefault(name, []).append((keep(wanted), flag, have))
+                    if is_soname(wanted):
+                        used.append(keep(soname_base(wanted)))
+                    elif wanted.startswith("(") and ".so." in wanted:
+                        rich = _RICH_IF.match(wanted)
+                        if rich and is_soname(rich[1]):
+                            used.append(keep(soname_base(rich[1])))
                     repo.requires_evr.setdefault((name, evr), []).append((keep(wanted), flag, have))
             for path in fmt.findall(tag("c", "file")):
                 if path.text:
                     repo.provides.setdefault(keep(path.text), []).append((None, None, name))
+            if (given or used) and not name.endswith(("-debuginfo", "-debugsource")):
+                repo.linked.append((keep(build), name, evr, tuple(dict.fromkeys(given)), tuple(dict.fromkeys(used))))
         repo.provides.setdefault(name, []).append(("=", evr, name))
         repo.evrs.setdefault(name, set()).add(evr)
         repo.binaries[name] = source or name
@@ -414,7 +446,7 @@ def load_repo(url, cache_dir, force=False):
     cache = Path(cache_dir) / "repo"
     cache.mkdir(parents=True, exist_ok=True)
     urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    stored = cache / ("r7-" + urlhash + "-" + checksum[:32] + ".pickle")
+    stored = cache / ("r8s-" + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
@@ -541,6 +573,8 @@ def merge_repos(repos):
         for key, values in repo.sources.items():
             merged.sources.setdefault(key, set()).update(values)
         merged.binaries.update(repo.binaries)
+        merged.builds.update(getattr(repo, "builds", {}))
+        merged.linked.extend(getattr(repo, "linked", []))
         merged.python.update(repo.python)
         for key, values in repo.obsoletes.items():
             merged.obsoletes.setdefault(key, set()).update(values)
