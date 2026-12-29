@@ -155,7 +155,23 @@ class SideTag(Case):
         self.assertEqual([(ch.provider, ch.cap, ch.new, ch.consumers, ch.built) for ch in c.changes],
                          [("icu", OLD, NEW, ("stale",), True)])
         self.assertEqual(c.additions(), ["stale"])
-        c.verify([])
+        with self.assertRaises(P.HardStop) as stop:
+            c.verify([])
+        self.assertIn("not in the chain: stale", str(stop.exception))
+
+    def test_built_provider_consumer_rebuilt_in_chain(self):
+        self.spec("stale")
+        data = merged([self.lib, pkg("stale", needs=[OLD])], [pkg("icu", gives=[NEW], version="2.0")])
+        c = self.checker(data, ["stale"])
+        c.verify([["stale"]])
+
+    def test_built_provider_consumer_without_release_bump(self):
+        self.spec("stale", rel="1")
+        data = merged([self.lib, pkg("stale", needs=[OLD])], [pkg("icu", gives=[NEW], version="2.0")])
+        c = self.checker(data, ["stale"])
+        with self.assertRaises(P.HardStop) as stop:
+            c.verify([["stale"]])
+        self.assertIn("without a Release bump: stale", str(stop.exception))
 
     def test_rebuilt_consumer_is_clean(self):
         self.spec("stale")
