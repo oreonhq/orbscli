@@ -180,6 +180,60 @@ class SideTag(Case):
         self.assertEqual(self.checker(data, []).changes, [])
 
 
+class EmbeddedVersion(Case):
+    old, new = "libtcl9.0.so()(64bit)", "libtcl9.1.so()(64bit)"
+
+    def setUp(self):
+        super().setUp()
+        self.spec("tcl", "9.1.0", "1", body="%files\n/usr/lib64/libtcl9.1.so\n")
+        self.stable = [pkg("tcl", gives=[self.old], version="9.0.4"), pkg("stale", needs=[self.old])]
+
+    def test_only_versioned_names(self):
+        self.assertEqual(P.linked_soname(self.old), self.old)
+        self.assertEqual(P.linked_soname("libtcl9tk9.0.so()"), "libtcl9tk9.0.so()")
+        self.assertEqual(P.linked_soname("liblua-5.5.so()(64bit)"), "liblua-5.5.so()(64bit)")
+        self.assertEqual(P.linked_soname(OLD), OLD)
+        for cap in ("libfoo.so()(64bit)", "libnss3.so()(64bit)", "libtcl9.0.so.debug()(64bit)"):
+            self.assertIsNone(P.linked_soname(cap))
+
+    def test_built_provider_stops(self):
+        self.spec("stale", rel="1")
+        data = merged(self.stable, [pkg("tcl", gives=[self.new], version="9.1.0")])
+        c = self.checker(data, [])
+        self.assertEqual([(ch.provider, ch.cap, ch.new, ch.consumers, ch.built) for ch in c.changes],
+                         [("tcl", self.old, self.new, ("stale",), True)])
+        with self.assertRaises(P.HardStop) as stop:
+            c.verify([])
+        self.assertIn("not in the chain and need a Release bump: stale", str(stop.exception))
+
+    def test_renamed_middle_version(self):
+        old, new = "libtcl8tk8.6.so()(64bit)", "libtcl9tk9.0.so()(64bit)"
+        data = merged([pkg("tk", gives=[old], version="8.6.1")], [pkg("tk", gives=[new], version="9.0.0")])
+        self.assertEqual(S.Published(data).replaced["tk"], {old: new})
+
+    def test_rebuilt_consumer_is_clean(self):
+        self.spec("stale")
+        data = merged(self.stable, [pkg("tcl", gives=[self.new], version="9.1.0")])
+        self.checker(data, ["stale"]).verify([["stale"]])
+
+    def test_planned_bump(self):
+        self.spec("stale", rel="1")
+        c = self.checker(repo(self.stable), ["tcl"])
+        self.assertEqual([(ch.cap, ch.new, ch.built) for ch in c.changes], [(self.old, self.new, False)])
+        with self.assertRaises(P.HardStop):
+            c.verify([["tcl"]])
+
+    def test_planned_glob(self):
+        self.spec("tcl", "9.1.0", "1", body="%files\n/usr/lib64/lib*9.1.so\n")
+        self.assertEqual([ch.new for ch in self.checker(repo(self.stable), ["tcl"]).changes], [self.new])
+
+    def test_point_release_and_kept_compat(self):
+        self.assertEqual(S.judge_embedded("", self.old, "9.0.4", "9.0.5")[0], S.KEPT)
+        text = "/usr/lib64/libtcl9.0.so\n/usr/lib64/libtcl9.1.so\n"
+        self.assertEqual(S.judge_embedded(text, self.old, "9.0.4", "9.1.0")[0], S.KEPT)
+        self.assertEqual(S.judge_embedded("", self.old, "9.0.4", "9.1.0")[0], S.UNKNOWN)
+
+
 class Ordering(Case):
     def test_moves_after_stale_consumer(self):
         graph = {"icu": set(), "app": {"icu"}, "stale": {"icu"}}
