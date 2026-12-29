@@ -484,7 +484,7 @@ class Buildroots:
             mine = [(n, None, None) for n, _o, _v in mine]
             recs, supps = (weak or {}).get(b, ((), ()))
             if old is None:
-                gives = [p[0] for p in r.get("provides", ()) if P.is_soname(p[0])]
+                gives = [p[0] for p in r.get("provides", ()) if P.linked_soname(p[0])]
                 pkg = Pkg(b, source, w.pkgs[b].evr, mine, recs, supps, (), gives)
             else:
                 have = {_bare(d[0]) for d in old.needs}

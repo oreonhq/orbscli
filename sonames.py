@@ -44,6 +44,39 @@ def capability(lib, version, wide):
     return "%s.so.%s()%s" % (lib, version, wide)
 
 
+def embedded(cap):
+    m = P.EMBEDDED_SONAME.match(cap or "")
+    return (m[1], m[2], m[3] or "") if m else None
+
+
+def embedded_capability(lib, version, wide):
+    return "%s%s.so()%s" % (lib, version, wide)
+
+
+def _link_family(cap):
+    parts = split_cap(cap)
+    if parts:
+        return ("", parts[0], parts[2]), ("", _family(parts[0]), parts[2])
+    lib, _ver, wide = embedded(cap)
+    return (".so", lib, wide), (".so", re.sub(r"\d+(?:\.\d+)*", "#", lib), wide)
+
+
+def judge_embedded(text, cap, old_version, new_version):
+    lib, ver, wide = embedded(cap)
+    named = set(re.findall(r"(?<![\w.+-])(lib[\w.+*?-]*?)\.so(?![\w.])", text))
+    old, moved = lib + ver, derive(ver, None, old_version, new_version)
+    if old in named:
+        return KEPT, cap, "spec file list"
+    if moved is None:
+        return UNKNOWN, None, "the version in the library name does not follow the package version"
+    if moved == ver:
+        return KEPT, cap, "version-derived soname"
+    new = lib + moved
+    if new in named or any("*" in n and fnmatch.fnmatchcase(new, n) and not fnmatch.fnmatchcase(old, n) for n in named):
+        return REMOVED, embedded_capability(lib, moved, wide), "spec file list"
+    return UNKNOWN, None, "the spec does not name %s.so" % new
+
+
 def newest(evrs):
     best = None
     for e in evrs:
@@ -108,9 +141,9 @@ class Published:
                 now = set(self.provides.get(source, {}))
                 added = sorted(now - caps)
                 for cap in sorted(caps - now):
-                    lib, _ver, wide = split_cap(cap)
-                    same = [n for n in added if split_cap(n)[::2] == (lib, wide)]
-                    same = same or [n for n in added if split_cap(n)[2] == wide and _family(split_cap(n)[0]) == _family(lib)]
+                    exact, family = _link_family(cap)
+                    same = [n for n in added if _link_family(n)[0] == exact]
+                    same = same or [n for n in added if _link_family(n)[1] == family]
                     if same:
                         self.replaced[source][cap] = same[-1]
 
@@ -743,11 +776,16 @@ class Checker:
                     for c in caps:
                         out[(arch, c)] = (UNKNOWN, None, "cannot expand the spec: %s" % exc)
                     continue
-                libs = sorted({split_cap(c)[0] for r in self.repos.values() for c in r.provides.get(source, {})})
+                libs = sorted({split_cap(c)[0] for r in self.repos.values() for c in r.provides.get(source, {})
+                               if split_cap(c)})
                 cache[key] = (raw, text, ev, self._upstream(spec, raw, text, ev, old[1], libs))
-            _raw, _text, ev, (now, before) = cache[key]
-            family = Counter(split_cap(c)[::2] for c in repo.provides[source])
+            _raw, text, ev, (now, before) = cache[key]
+            family = Counter(split_cap(c)[::2] for c in repo.provides[source] if split_cap(c))
             for c in sorted(caps):
+                if not split_cap(c):
+                    if old[1] != new[1]:
+                        out[(arch, c)] = judge_embedded(text, c, old[1], new[1])
+                    continue
                 lib, ver, wide = split_cap(c)
                 count = family[(lib, wide)]
                 verdict = judge_spec(ev, c, old[1], new[1], count)
@@ -821,6 +859,8 @@ class Checker:
                     self._texts[n] = Path(self.specs.peek(n).path).read_text(errors="replace")
                 except (OSError, TypeError):
                     continue
+        if not split_cap(cap):
+            return False
         lib, ver, _wide = split_cap(cap)
         stem = lib[3:] if lib.startswith("lib") and len(lib) > 4 else lib
         for n, raw in self._texts.items():

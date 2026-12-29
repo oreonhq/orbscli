@@ -319,6 +319,7 @@ _FLAGS = {"EQ": "=", "GE": ">=", "LE": "<=", "GT": ">", "LT": "<"}
 SONAME = re.compile(r"^([^/\s()*]+?)\.so\.([0-9][0-9A-Za-z.~_+-]*)\(\)(\(64bit\))?(?:\([^()]+\))?$")
 
 
+EMBEDDED_SONAME = re.compile(r"^(lib[^/\s()*]*?[A-Za-z_+-])(\d+(?:\.\d+)+)\.so\(\)(\(64bit\))?(?:\([^()]+\))?$")
 _RICH_IF = re.compile(r"^\((\S+) if \S+\)$")
 
 
@@ -329,6 +330,16 @@ def is_soname(cap):
 def soname_base(cap):
     m = SONAME.match(cap)
     return "%s.so.%s()%s" % (m[1], m[2], m[3] or "")
+
+
+def linked_soname(cap):
+    if is_soname(cap):
+        return soname_base(cap)
+    if cap and ".so()" in cap:
+        m = EMBEDDED_SONAME.match(cap)
+        if m:
+            return "%s%s.so()%s" % (m[1], m[2], m[3] or "")
+    return None
 
 
 def _fetch(url, timeout=120):
@@ -441,8 +452,9 @@ def parse_primary(stream, records=False):
                     flag = _FLAGS.get(entry.get("flags") or "")
                     have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
                     repo.provides.setdefault(provided, []).append((flag, have, name))
-                    if is_soname(provided):
-                        given.append(keep(soname_base(provided)))
+                    linked = linked_soname(provided)
+                    if linked:
+                        given.append(keep(linked))
             gone = fmt.find(tag("r", "obsoletes"))
             if gone is not None:
                 for entry in gone.findall(tag("r", "entry")):
@@ -457,12 +469,14 @@ def parse_primary(stream, records=False):
                     flag = _FLAGS.get(entry.get("flags") or "")
                     have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
                     repo.requires.setdefault(name, []).append((keep(wanted), flag, have))
-                    if is_soname(wanted):
-                        used.append(keep(soname_base(wanted)))
-                    elif wanted.startswith("(") and ".so." in wanted:
+                    linked = linked_soname(wanted)
+                    if linked:
+                        used.append(keep(linked))
+                    elif wanted.startswith("(") and ".so" in wanted:
                         rich = _RICH_IF.match(wanted)
-                        if rich and is_soname(rich[1]):
-                            used.append(keep(soname_base(rich[1])))
+                        linked = linked_soname(rich[1]) if rich else None
+                        if linked:
+                            used.append(keep(linked))
                     repo.requires_evr.setdefault((name, evr), []).append((keep(wanted), flag, have))
             for path in fmt.findall(tag("c", "file")):
                 if path.text:
@@ -507,7 +521,7 @@ def load_repo(url, cache_dir, force=False, records=False):
     cache = Path(cache_dir) / ("records" if records else "repo")
     cache.mkdir(parents=True, exist_ok=True)
     urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    stored = cache / (("p1-" if records else "r9s-") + urlhash + "-" + checksum[:32] + ".pickle")
+    stored = cache / (("p2-" if records else "r10s-") + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
