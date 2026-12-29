@@ -329,5 +329,147 @@ class CommandTest(unittest.TestCase):
         self.assertEqual((result.exit_code, data["ok"], data["counts"]["downgrade"]), (1, False, 1))
 
 
+class Store(dict):
+    def __init__(self, specs):
+        super().__init__(specs)
+        self.light = self
+
+    def load(self, name):
+        return self[name]
+
+    def done(self, name, repos):
+        return P.published(self[name], repos)
+
+
+class Resolver:
+    def refresh(self, spec):
+        pass
+
+
+class Planner(Forms):
+    finish_bootstrap = P.Planner.finish_bootstrap
+    prepare = P.Planner.prepare
+
+    def __init__(self, specs, repos):
+        self.specs, self.repos = specs, repos
+        self.force, self.finishing, self.fresh_notes, self.boot_brs = set(), set(), {}, {}
+        self.resolver, self.dynamic = Resolver(), False
+
+    def published_incomplete(self, name):
+        return []
+
+
+class Response:
+    def __init__(self, body):
+        self.status_code, self.body = 200, body
+        self.headers = {"content-type": "text/plain" if isinstance(body, str) else "application/json"}
+        self.text = body
+
+    def json(self):
+        return self.body
+
+
+class History(Cli):
+    def __init__(self, jobs, groups):
+        self.jobs, self.groups = jobs, groups
+
+    def get_api_url(self):
+        return "api"
+
+    def get_token(self):
+        return ""
+
+    def _side_tag_info(self, api, tag):
+        return tag, 1
+
+    def http_json(self, method, api, path, token=None, params=None):
+        if path == "/api/builds":
+            return {"items": self.jobs, "total": len(self.jobs)}
+        return {"groups": self.groups}
+
+    def http_request_raw(self, method, api, path, timeout=None):
+        if path.endswith("/attempts"):
+            return Response([{"id": 7, "status": "success"}])
+        if path.endswith("/artifacts"):
+            return Response([{"filename": "a-2.0-1.src.rpm"}])
+        if path.endswith("/files"):
+            return Response({"files": [{"name": "rebuild/mock_output.log"}]})
+        return Response("mock starting, args: mock --define 'bootstrap 1'")
+
+
+def job(number, name, layer):
+    return {"id": number, "package_name": name, "architecture": "x86_64", "rpmbuild_plan_id": 9,
+            "rpmbuild_layer_index": layer, "created_at": "2026-12-29T0%d:00:00Z" % number,
+            "completed_at": "2026-12-29T0%d:10:00Z" % number}
+
+
+class FullBuildTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        stable, side = [pkg("a"), pkg("b")], [pkg("a", "2.0"), pkg("b", "2.0")]
+        publish(root / "stable", stable)
+        publish(root / "tag", side)
+        patch = mock.patch.object(plancmd, "CACHE", root / "cache")
+        patch.start()
+        self.addCleanup(patch.stop)
+        base = P.parse_primary(io.BytesIO(primary(stable)))
+        base.base = True
+        self.repos = {"x86_64": P.merge_repos([base, P.parse_primary(io.BytesIO(primary(side)))])}
+        self.store = Store({n: P.Spec(n, evr=("0", "2.0", "1"), arches=["x86_64"], rpm_name=n) for n in "ab"})
+        self.planner = Planner(self.store, self.repos)
+        self.urls = {"x86_64": [(root / "stable").as_uri(), (root / "tag").as_uri()]}
+
+    def unfinished(self, jobs, groups=(("a", "b"), ("a",))):
+        cli = History(jobs, [list(g) for g in groups])
+        ctx = plancmd.Context.__new__(plancmd.Context)
+        ctx.cli, ctx.side_tag, ctx._jobs, ctx._plan_groups = cli, "tag", None, {}
+        ctx.urls, ctx.specs = self.urls, self.store
+        return plancmd.unfinished_bootstraps(cli, ctx, self.planner, 2)
+
+    def test_leftover_bootstrap_gets_full_build(self):
+        left = self.unfinished([job(1, "a", 0), job(2, "b", 0)])
+        self.assertEqual(list(left), ["a"])
+        self.assertIsNone(self.planner.prepare("a"))
+        self.assertEqual(plancmd.schedule_full_builds(self.planner, left, ["b"], True), ["b", "a"])
+        self.assertEqual(self.planner.prepare("a").name, "a")
+        self.assertIn("a", self.planner.force)
+        self.assertIn("chain 9", self.planner.fresh_notes["a"])
+        self.assertIsNone(self.planner.prepare("b"))
+
+    def test_consumers_keep_using_the_published_build(self):
+        self.planner.finish_bootstrap("a", "job 1")
+        self.planner.arches, self.planner.dynamic_cache = ["x86_64"], {}
+        self.planner.own_requirements = lambda spec, dynamic=None: {"x86_64": ["a"]}
+        self.planner.resolver.spec_providers = lambda *a: {"a"}
+        self.planner.resolver.served = lambda *a: True
+        graph = {"a": set(), "b": set()}
+        self.assertEqual(P.Planner.chain_br_providers(self.planner, "b", graph), set())
+        self.planner.resolver.served = lambda *a: False
+        self.assertEqual(P.Planner.chain_br_providers(self.planner, "b", graph), {"a"})
+
+    def test_finished_full_build_stays_out(self):
+        self.assertEqual(self.unfinished([job(1, "a", 0), job(2, "a", 1)]), {})
+
+    def test_exact_selection(self):
+        left = self.unfinished([job(1, "a", 0)])
+        self.assertEqual(plancmd.schedule_full_builds(self.planner, left, ["b"], False), ["b"])
+        self.assertEqual(self.planner.force, set())
+        self.assertEqual(plancmd.schedule_full_builds(self.planner, left, ["a"], False), ["a"])
+        self.assertEqual(self.planner.force, {"a"})
+
+    def test_bumped_spec_is_not_forced(self):
+        self.store["a"].evr = ("0", "2.0", "2")
+        left = self.unfinished([job(1, "a", 0)])
+        self.assertEqual(plancmd.schedule_full_builds(self.planner, left, [], True), ["a"])
+        self.assertEqual(self.planner.force, set())
+
+    def test_missing_history_stops(self):
+        with mock.patch.object(History, "_side_tag_info", lambda *a: ("tag", None)):
+            with self.assertRaises(click.ClickException):
+                self.unfinished([])
+
+
 if __name__ == "__main__":
     unittest.main()
