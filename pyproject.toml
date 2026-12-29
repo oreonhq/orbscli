@@ -33,5 +33,6 @@ py-modules = [
   "repoclosure",
   "sonames",
   "buildroots",
+  "sidetag",
   "soname_sources",
 ]
