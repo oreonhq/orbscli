@@ -176,9 +176,7 @@ def _stamp(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() if text else None
 
 
-def _boot_sources(cli, side_tag, root, merges, jobs, notes):
-    history = Context.__new__(Context)
-    history.cli, history.side_tag, history._jobs, history._plan_groups = cli, side_tag, None, {}
+def _boot_history(cli, history, arches, jobs):
     api = cli.get_api_url()
 
     def fetch(path):
@@ -191,16 +189,48 @@ def _boot_sources(cli, side_tag, root, merges, jobs, notes):
             return None
 
     runs = {}
+    built = history._side_tag_jobs()
+    plans = sorted({int(i["rpmbuild_plan_id"]) for items in built.values() for i in items
+                    if i.get("rpmbuild_plan_id") is not None})
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(history._groups_of_plan, plans))
+    for name in built:
+        for arch in arches:
+            runs[(name, arch)] = history.build_history(name, arch, loose=True)
+    return runs, lambda run, build: ST.built_as_bootstrap(fetch, run, build)
+
+
+def _spec_alias(light):
+    return {entry.rpm_name: name for name, entry in light.items() if entry.rpm_name and entry.rpm_name != name}
+
+
+def _boot_forms(planner, store, light, alias, notes):
+    def forms(source, arch, build):
+        name = source if source in store else alias.get(source)
+        if name is None or "bootstrap" not in (light[name].flags or ()):
+            return []
+        spec = store.load(name)
+        try:
+            return ST.full_only(planner, spec, arch, build)
+        except (P.PlanError, OSError, ValueError) as exc:
+            notes.append("cannot compare the bootstrap form of %s on %s: %s" % (name, arch, exc))
+            return []
+    return forms
+
+
+def _runs_lookup(runs, alias):
+    def runs_of(source, arch):
+        return runs.get((source, arch)) or runs.get((alias.get(source), arch)) or []
+    return runs_of
+
+
+def _boot_sources(cli, side_tag, root, merges, jobs, notes):
+    history = Context.__new__(Context)
+    history.cli, history.side_tag, history._jobs, history._plan_groups = cli, side_tag, None, {}
+    runs, confirm = {}, None
     known = True
     try:
-        built = history._side_tag_jobs()
-        plans = sorted({int(i["rpmbuild_plan_id"]) for items in built.values() for i in items
-                        if i.get("rpmbuild_plan_id") is not None})
-        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-            list(pool.map(history._groups_of_plan, plans))
-        for name in built:
-            for arch in merges:
-                runs[(name, arch)] = history.build_history(name, arch, loose=True)
+        runs, confirm = _boot_history(cli, history, list(merges), jobs)
     except (click.ClickException, httpx.HTTPError, SystemExit, ValueError, KeyError) as exc:
         known = False
         notes.append("build history of %s is unavailable (%s), bootstrap builds are judged from specs only"
@@ -215,32 +245,66 @@ def _boot_sources(cli, side_tag, root, merges, jobs, notes):
         tool.macro_index = S.macro_index(root, light)
         tool.brs_of = lambda name: light[name].brs.get("x86_64", ()) if name in light else ()
         store = S.SpecStore(tool, light, arches)
-        alias = {entry.rpm_name: name for name, entry in light.items() if entry.rpm_name and entry.rpm_name != name}
+        alias = _spec_alias(light)
         repos = {}
         for arch, merge in merges.items():
             merge.stable_repo.base = True
             repos[arch] = P.merge_repos([merge.stable_repo, merge.side_repo])
         planner = P.Planner(tool, store, repos, arches, False, jobs)
-
-        def forms(source, arch, build):
-            name = source if source in store else alias.get(source)
-            if name is None or "bootstrap" not in (light[name].flags or ()):
-                return []
-            spec = store.load(name)
-            try:
-                return ST.full_only(planner, spec, arch, build)
-            except (P.PlanError, OSError, ValueError) as exc:
-                notes.append("cannot compare the bootstrap form of %s on %s: %s" % (name, arch, exc))
-                return []
+        forms = _boot_forms(planner, store, light, alias, notes)
     elif not known:
         raise click.ClickException("cannot check bootstrap builds: no build history and no spec root")
     else:
         notes.append("no spec root found, bootstrap builds are judged from build history only")
 
-    def runs_of(source, arch):
-        return runs.get((source, arch)) or runs.get((alias.get(source), arch)) or []
+    return (_runs_lookup(runs, alias) if known else None), confirm, forms, tmp
 
-    return (runs_of if known else None), (lambda run, build: ST.built_as_bootstrap(fetch, run, build)), forms, tmp
+
+def side_tag_merges(urls, refresh=False):
+    merges = {}
+    for arch, items in urls.items():
+        if len(items) < 2:
+            continue
+        try:
+            side = P.load_repo(items[1], CACHE, refresh, records=True)
+        except Exception:
+            continue
+        stable = P.load_repo(items[0], CACHE, refresh, records=True)
+        merges[arch] = ST.Merge(arch, stable, side, items[0], items[1])
+    return merges
+
+
+def unfinished_bootstraps(cli, ctx, planner, jobs, refresh=False):
+    merges = side_tag_merges(ctx.urls, refresh)
+    if not any(merge.new_builds for merge in merges.values()):
+        return {}
+    try:
+        runs, confirm = _boot_history(cli, ctx, list(merges), jobs)
+    except (click.ClickException, httpx.HTTPError, SystemExit, ValueError, KeyError) as exc:
+        raise click.ClickException("chain generation stopped. build history of %s is unavailable (%s), so "
+                                   "bootstrap builds without a full build cannot be found"
+                                   % (ctx.side_tag, getattr(exc, "message", None) or exc))
+    light = ctx.specs.light
+    alias = _spec_alias(light)
+    notes = []
+    forms = _boot_forms(planner, ctx.specs, light, alias, notes)
+    runs_of = _runs_lookup(runs, alias)
+    found = {}
+    for arch, merge in merges.items():
+        for source, (reason, _missing) in ST.bootstrap_leftovers(merge, runs_of, confirm, forms, jobs).items():
+            name = source if source in ctx.specs else alias.get(source)
+            if name is not None:
+                found.setdefault(name, "%s on %s" % (reason, arch))
+    if notes:
+        raise click.ClickException("chain generation stopped. " + "; ".join(notes))
+    return found
+
+
+def schedule_full_builds(planner, unfinished, names, expand):
+    chosen = [name for name in sorted(unfinished) if expand or name in names]
+    for name in chosen:
+        planner.finish_bootstrap(name, unfinished[name])
+    return list(dict.fromkeys(list(names) + chosen))
 
 
 def run_plan(planner, seeds):
@@ -862,6 +926,10 @@ def register(cli_group, cli):
         ctx.say("Planning %d packages%s" % (
             len(seeds), " (exact selection)" if exact and not kw.get("also_bumped") else ""))
         planner = ctx.planner(dynamic=not kw["no_dynamic"])
+        unfinished = unfinished_bootstraps(cli, ctx, planner, kw["jobs"], kw["refresh"]) if kw.get("side_tag") else {}
+        if unfinished:
+            seeds = schedule_full_builds(planner, unfinished, seeds, expand_bumped)
+            unfinished = {name: why for name, why in unfinished.items() if name in seeds}
         planner.sonames = SN.Checker(ctx.tool, ctx.specs, ctx.repos, ctx.arches, kw["jobs"], ctx.say,
                                      add=bool(kw.get("add_soname_consumers")))
         plan = run_plan(planner, seeds)
@@ -885,7 +953,7 @@ def register(cli_group, cli):
         already_built = set()
         if kw.get("side_tag"):
             already_built = _side_tag_built_names(cli, ctx, kw["side_tag"], ctx.names, kw["jobs"])
-            already_built -= {P.show(name) for name in getattr(planner, "force", ())}
+            already_built -= {P.show(name) for name in getattr(planner, "force", ())} | set(unfinished)
             if already_built:
                 layers = [[n for n in layer if P.show(n) not in already_built] for layer in layers]
                 layers = [layer for layer in layers if layer]
@@ -922,6 +990,10 @@ def register(cli_group, cli):
         in_chain = [P.show(n) for layer in layers for n in layer]
         chain_names = set(in_chain)
         blocked_names = set(plan.blocked) | {P.show(name) for name in plan.blocked}
+        lost = sorted(set(unfinished) - {n for layer in layers for n in layer} - blocked_names)
+        if lost:
+            raise click.ClickException("Self-check failed: bootstrap builds in the side tag without a full build "
+                                       "in the chain: %s" % ", ".join(lost))
         published = omitted_published(
             requested, chain_names, blocked_names, ctx.specs, ctx.repos, ctx.arches,
             getattr(plan, "done", ())) if exact else []
@@ -998,7 +1070,8 @@ def register(cli_group, cli):
             missing, stale = chain_mismatch(ctx.specs, ctx.repos, ctx.arches, ctx.names,
                                             in_chain + [P.show(n) for n in plan.blocked], requested,
                                             stale_noted={n for n, note in plan.notes.items()
-                                                         if "spec changed after the last published build" in note})
+                                                         if "spec changed after the last published build" in note}
+                                            | set(unfinished))
             if missing or stale:
                 raise click.ClickException(
                     "Self-check failed: local EVR newer than published but not in the chain: %s; "

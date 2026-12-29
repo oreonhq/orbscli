@@ -2620,6 +2620,7 @@ class Planner:
         self.alt_cache = {}
         self.fresh_notes = {}
         self.force = set()
+        self.finishing = set()
         self.stale_first = set()
         self.boot_cache = {}
         self.boot_brs = {}
@@ -3270,6 +3271,12 @@ class Planner:
                 "gobject-introspection-devel" in item or "pkgconfig(gobject-introspection-1.0)" in item
                 for items in spec.brs.values() for item in items)
         return cached[spec.name]
+
+    def finish_bootstrap(self, name, reason):
+        if self.specs.done(name, self.repos):
+            self.force.add(name)
+            self.finishing.add(name)
+            self.fresh_notes[name] = "only a bootstrap build is published (%s), building the full form" % reason
 
     def prepare(self, name):
         store = self.specs
@@ -4139,6 +4146,9 @@ class Planner:
                     continue
                 providers = set(self.resolver.spec_providers(atom, op, want))
                 forced = getattr(self, "force", None) or ()
+                finishing = getattr(self, "finishing", None)
+                if finishing:
+                    forced = set(forced) - finishing
                 if forced:
                     for arch in self.arches:
                         repo = self.repos.get(arch)
@@ -4153,7 +4163,7 @@ class Planner:
                         continue
                     if provider in found:
                         continue
-                    if provider not in (getattr(self, "force", None) or ()) and nvr_is_published(self, provider):
+                    if provider not in forced and nvr_is_published(self, provider):
                         repos = [self.repos[arch] for arch in self.arches if arch in self.repos]
                         if repos and all(self.resolver.served(repo, atom, op, want) for repo in repos):
                             continue
@@ -4211,7 +4221,7 @@ class Planner:
         late_heads = []
         full_heads = []
         names = sorted(key for key in graph if not key.endswith(BOOT) and key not in self.done
-                       and not reasons.get(key)
+                       and not reasons.get(key) and key not in (getattr(self, "finishing", None) or ())
                        and (self.replaced(key) or self.buildroot_update(key)))
         stale = {name for name in names if self.stale_replacement(name) or self.buildroot_update(name)}
         def reaches(src, dst):
