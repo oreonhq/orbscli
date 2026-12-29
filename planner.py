@@ -290,6 +290,10 @@ class Repo:
         self.base_bins = set()
         self.builds = {}
         self.linked = []
+        self.owners = {}
+        self.recommends = {}
+        self.supplements = {}
+        self.base_builds = set()
 
     def satisfies(self, name, op, want):
         entries = self.provides.get(name)
@@ -384,6 +388,16 @@ def parse_primary(stream):
             if exact or build not in repo.builds:
                 repo.builds[build] = evr[0]
             repo.sources.setdefault(source, set()).add(evr)
+            repo.owners[(name, evr)] = keep(build)
+            for kind, table in (("recommends", repo.recommends), ("supplements", repo.supplements)):
+                weak = fmt.find(tag("r", kind))
+                for entry in (weak.findall(tag("r", "entry")) if weak is not None else ()):
+                    wanted = entry.get("name")
+                    if not wanted:
+                        continue
+                    flag = _FLAGS.get(entry.get("flags") or "")
+                    have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
+                    table.setdefault((name, evr), []).append((keep(wanted), flag, have))
             key = (source, evr)
             if built > repo.build_times.get(key, 0):
                 repo.build_times[key] = built
@@ -446,7 +460,7 @@ def load_repo(url, cache_dir, force=False):
     cache = Path(cache_dir) / "repo"
     cache.mkdir(parents=True, exist_ok=True)
     urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    stored = cache / ("r8s-" + urlhash + "-" + checksum[:32] + ".pickle")
+    stored = cache / ("r9s-" + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
@@ -575,6 +589,13 @@ def merge_repos(repos):
         merged.binaries.update(repo.binaries)
         merged.builds.update(getattr(repo, "builds", {}))
         merged.linked.extend(getattr(repo, "linked", []))
+        merged.owners.update(getattr(repo, "owners", {}))
+        merged.recommends.update(getattr(repo, "recommends", {}))
+        merged.supplements.update(getattr(repo, "supplements", {}))
+        if repo.base:
+            merged.base_builds.update(getattr(repo, "builds", {}))
+        else:
+            merged.base_builds.update(getattr(repo, "base_builds", ()))
         merged.python.update(repo.python)
         for key, values in repo.obsoletes.items():
             merged.obsoletes.setdefault(key, set()).update(values)
