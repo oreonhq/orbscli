@@ -31,4 +31,6 @@ py-modules = [
   "chain_metadata",
   "cabal",
   "repoclosure",
+  "sonames",
+  "soname_sources",
 ]

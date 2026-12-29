@@ -23,9 +23,11 @@ import httpx
 try:
     from . import planner as P
     from . import scan as S
+    from . import sonames as SN
 except ImportError:
     import planner as P
     import scan as S
+    import sonames as SN
 
 CACHE = Path.home() / ".cache" / "orbscli-plan"
 
@@ -781,6 +783,8 @@ def register(cli_group, cli):
         ctx.say("Planning %d packages%s" % (
             len(seeds), " (exact selection)" if exact and not kw.get("also_bumped") else ""))
         planner = ctx.planner(dynamic=not kw["no_dynamic"])
+        planner.sonames = SN.Checker(ctx.tool, ctx.specs, ctx.repos, ctx.arches, kw["jobs"], ctx.say,
+                                     add=bool(kw.get("add_soname_consumers")))
         plan = run_plan(planner, seeds)
         missing_lines = []
         requested_names = {P.show(name) for name in requested}
@@ -810,6 +814,13 @@ def register(cli_group, cli):
                 if kw.get("verbose"):
                     ctx.say(", ".join(sorted(already_built)))
         dropped = already_built
+        if kw.get("verbose"):
+            for line in planner.sonames.handled() + planner.sonames.unknown():
+                ctx.say(line)
+        try:
+            planner.sonames.verify(layers, set(requested) | set(getattr(plan, "done", ())))
+        except P.HardStop as exc:
+            raise click.ClickException("chain generation stopped. " + str(exc))
         text = P.chain_text(layers, plan.bootstrap)
         if os.environ.get("ORBSCLI_DUMP_CHAIN"):
             Path(os.environ["ORBSCLI_DUMP_CHAIN"]).write_text(text + "\n", encoding="utf-8")
@@ -953,6 +964,8 @@ def register(cli_group, cli):
             click.option("--no-dynamic", is_flag=True, help="Skip generated BuildRequires (pyproject, cargo, go, R)."),
             click.option("--drop-side-tag-built", is_flag=True,
                          help="Leave out packages that already built ok on every arch via the side tag."),
+            click.option("--add-soname-consumers", is_flag=True,
+                         help="Add bumped consumers of removed sonames to the chain instead of stopping."),
             click.option("--strict", is_flag=True, help="Exit 2 when anything is held back."),
             click.option("--verbose", is_flag=True),
         ]):

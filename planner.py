@@ -2563,6 +2563,7 @@ class Planner:
         self._commit_lock = threading.Lock()
         threading.Thread(target=self.commit_index, daemon=True).start()
         self.gir_delta_cache = {}
+        self.sonames = None
 
     def _repo_serves_edge(self, name, owner):
         reqs = self.edge_reqs.get((name, owner))
@@ -3226,10 +3227,14 @@ class Planner:
         seeds = list(dict.fromkeys(seeds))
         self._pin_forced = []
         result = self._plan_once(seeds)
-        for _round in range(3):
+        limit, used = 3, 0
+        while used < limit:
+            used += 1
             extra = self._pin_forced
             if not extra:
                 break
+            if self.sonames is not None and getattr(self, "_soname_extra", None):
+                limit += 1
             self._pin_forced = []
             seeds = list(dict.fromkeys(seeds + extra))
             result = self._plan_once(seeds)
@@ -3371,9 +3376,15 @@ class Planner:
         unresolved = {name: value for name, value in unresolved.items() if name in keep}
         self.done = done
         notes = {}
+        if self.sonames is not None:
+            self.sonames.detect(keep)
+            self._soname_extra = self.sonames.additions(done)
+            self._pin_forced = list(self._soname_extra)
         self.split_cycles(graph, reasons, notes)
         self.order_in_chain_requires(graph)
         self.split_replacements(graph, reasons, notes)
+        if self.sonames is not None:
+            self.sonames.order(graph)
         for name, text in self.fresh_notes.items():
             if name in keep:
                 notes[name] = text
