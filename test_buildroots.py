@@ -130,6 +130,14 @@ class Metadata(unittest.TestCase):
         self.assertEqual(data.owners[key], ("a", "1.0", "1"))
         self.assertEqual(data.base_builds, {("a", "1.0", "1")})
 
+    def test_mixed_subpackage_epochs(self):
+        data = repo([pkg("perl-debuginfo", source="perl"), pkg("perl", rel="7"), pkg("perl-sub", rel="7", source="perl")])
+        data.owners = {(b, ("0" if b == "perl-sub" else "4",) + e[1:]): k for (b, e), k in data.owners.items()}
+        data.builds = {("perl", "1.0", "1"): "4", ("perl", "1.0", "7"): "0"}
+        latest = S.Published(data).latest
+        self.assertEqual(latest["perl"], ("4", "1.0", "7"))
+        self.assertEqual(set(B.World(data, latest).pkgs), {"perl", "perl-sub"})
+
     def test_closure(self):
         data = repo([pkg("a", needs=["(late if z)", "b"], recs=["w", "(never if absent)", "(cond if w)"]),
                      pkg("b", needs=["z"]), pkg("z"), pkg("late"), pkg("w"), pkg("never"), pkg("cond"),

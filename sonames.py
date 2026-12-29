@@ -52,11 +52,29 @@ def newest(evrs):
     return best
 
 
+def build_epochs(repo):
+    builds = dict(getattr(repo, "builds", {}))
+    seen = defaultdict(set)
+    named = {}
+    for (binary, evr), build in getattr(repo, "owners", {}).items():
+        build = tuple(build)
+        if tuple(evr[1:]) != build[1:]:
+            continue
+        seen[build].add(str(evr[0]))
+        if binary == build[0]:
+            named[build] = str(evr[0])
+    for build, epochs in seen.items():
+        if len(epochs) > 1 and build in builds:
+            builds[build] = named.get(build) or max(epochs, key=int)
+    return builds
+
+
 class Published:
     def __init__(self, repo):
         self.latest = {}
         by_source = defaultdict(list)
-        for (source, ver, rel), epoch in getattr(repo, "builds", {}).items():
+        builds = build_epochs(repo)
+        for (source, ver, rel), epoch in builds.items():
             by_source[source].append((str(epoch), ver, rel))
         for source, evrs in by_source.items():
             self.latest[source] = evrs[0] if len(evrs) == 1 else newest(evrs)
@@ -77,7 +95,7 @@ class Published:
         base = getattr(repo, "base_builds", ())
         if base:
             before = defaultdict(list)
-            for (source, ver, rel), epoch in getattr(repo, "builds", {}).items():
+            for (source, ver, rel), epoch in builds.items():
                 if (source, ver, rel) in base:
                     before[source].append((str(epoch), ver, rel))
             old = {s: (e[0] if len(e) == 1 else newest(e)) for s, e in before.items()}
