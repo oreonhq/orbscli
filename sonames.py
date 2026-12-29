@@ -928,7 +928,7 @@ class Checker:
                     where[node] = i
         rows = {}
         for ch in self.changes:
-            if ch.provider not in where or ch.built:
+            if ch.provider not in where and not ch.built:
                 continue
             got = defaultdict(set)
             for source in ch.consumers:
@@ -938,7 +938,7 @@ class Checker:
                 elif name in where:
                     if state == "stale":
                         got["stale"].add(name)
-                    elif where[name] <= where[ch.provider]:
+                    elif not ch.built and where[name] <= where[ch.provider]:
                         got["early"].add(name)
                 elif state == "stale":
                     got["stale" if name in selected else "missing_stale"].add(name)
