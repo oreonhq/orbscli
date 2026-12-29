@@ -3409,16 +3409,30 @@ class Planner:
             self._soname_extra = self.sonames.additions(done)
             self._pin_forced = list(self._soname_extra)
         self.split_cycles(graph, reasons, notes)
+        firm = {name: set(deps) for name, deps in graph.items()}
         self.order_in_chain_requires(graph)
+        preferred = {name: set(deps) for name, deps in graph.items()}
         self.split_replacements(graph, reasons, notes)
         if self.sonames is not None:
+            soft = {}
+            for name, deps in graph.items():
+                for dep in deps - firm.get(name, set()):
+                    if name in firm and show(dep) != show(name):
+                        soft[(name, dep)] = 1 if dep in preferred.get(name, ()) else 0
             self.sonames.order(graph)
+            for ch in self.sonames.changes:
+                for source in ch.consumers:
+                    soft.pop((self.sonames.spec_for(source), ch.provider), None)
         for name, text in self.fresh_notes.items():
             if name in keep:
                 notes[name] = text
         blocked = {name: list(dict.fromkeys(reason)) for name, reason in reasons.items() if reason}
         self.cascade(graph, blocked)
         layers = self.layer(graph, blocked)
+        if self.sonames is not None and self.sonames.changes:
+            layers = self.sonames.order_buildroots(self, graph, blocked, soft)
+            for name, text in self.sonames.buildroots.notes().items():
+                notes[name] = (notes[name] + ", " + text) if name in notes else text
         pin_notes = self.cabal_preflight(keep)
         for name, text in pin_notes.items():
             notes[name] = (notes[name] + ", " + text) if name in notes else text

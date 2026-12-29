@@ -635,6 +635,7 @@ def reaches(graph, start, goal):
 class Checker:
     def __init__(self, tool, specs, repos, arches, jobs=8, progress=None, upstream=None, add=False):
         self.tool, self.specs, self.arches, self.jobs = tool, specs, list(arches), jobs
+        self.raw = repos
         self.repos = {a: Published(repos[a]) for a in self.arches}
         self.say = progress or (lambda message: None)
         self.upstream = upstream or Upstream(getattr(tool, "cli", None), getattr(tool, "cache_dir", None))
@@ -643,6 +644,8 @@ class Checker:
         self.changes = []
         self._names = None
         self._texts = None
+        self.buildroots = None
+        self.graph = None
 
     def first_arch(self, spec):
         return next((a for a in spec.arches if a in self.arches), self.arches[0])
@@ -889,6 +892,16 @@ class Checker:
                 if name in graph and ch.provider in graph and not reaches(graph, ch.provider, name):
                     graph[name].add(ch.provider)
 
+    def order_buildroots(self, planner, graph, blocked, soft=()):
+        try:
+            from . import buildroots as B
+        except ImportError:
+            import buildroots as B
+        if self.buildroots is None:
+            self.buildroots = B.Buildroots(self, planner)
+        self.graph = graph
+        return self.buildroots.order(graph, blocked, soft)
+
     def problems(self, layers, selected=()):
         where = {}
         for i, layer in enumerate(layers):
@@ -932,6 +945,12 @@ class Checker:
             raise P.HardStop("bumped packages remove sonames that published packages still link against. "
                              "rebuild every consumer after its provider in the same chain, with a Release bump:\n  "
                              + "\n  ".join(lines))
+        if self.buildroots is not None:
+            lines = self.buildroots.problems(layers, self.graph)
+            if lines:
+                raise P.HardStop("buildroots of the chain would install packages that still link a removed soname, "
+                                 "so those builds would link the old library. rebuild the stale package first, "
+                                 "or keep it out of that buildroot:\n  " + "\n  ".join(lines))
 
     def unknown(self):
         seen = {}

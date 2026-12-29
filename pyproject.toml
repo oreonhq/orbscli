@@ -32,5 +32,6 @@ py-modules = [
   "cabal",
   "repoclosure",
   "sonames",
+  "buildroots",
   "soname_sources",
 ]
