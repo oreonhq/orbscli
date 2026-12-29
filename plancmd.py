@@ -24,7 +24,9 @@ try:
     from . import planner as P
     from . import scan as S
     from . import sonames as SN
+    from . import sidetag as ST
 except ImportError:
+    import sidetag as ST
     import planner as P
     import scan as S
     import sonames as SN
@@ -146,7 +148,7 @@ class Context:
             self._plan_groups[plan_id] = status.get("groups") or []
         return self._plan_groups[plan_id]
 
-    def build_history(self, name, arch):
+    def build_history(self, name, arch, loose=False):
         """Successful side-tag builds of a package on one arch: when, in which chain, and whether the chain planned it as bootstrap."""
         runs = []
         for item in self._side_tag_jobs().get(name, ()):
@@ -154,14 +156,91 @@ class Context:
                 continue
             plan_id = item.get("rpmbuild_plan_id")
             layer = item.get("rpmbuild_layer_index")
+            if (plan_id is None or layer is None) and loose:
+                created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")).timestamp()
+                runs.append({"job": item["id"], "plan": None, "created": created, "bootstrap": False,
+                             "done": _stamp(item.get("completed_at"))})
+                continue
             if plan_id is None or layer is None:
                 raise click.ClickException(
                     "build job %s of %s has no chain or layer, so it cannot be classified as bootstrap or full" % (item.get("id"), name))
             groups = self._groups_of_plan(int(plan_id))
             later = any(name in group for group in groups[int(layer) + 1:])
             created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")).timestamp()
-            runs.append({"job": item["id"], "plan": plan_id, "created": created, "bootstrap": later})
+            runs.append({"job": item["id"], "plan": plan_id, "created": created, "bootstrap": later,
+                         "done": _stamp(item.get("completed_at"))})
         return runs
+
+
+def _stamp(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() if text else None
+
+
+def _boot_sources(cli, side_tag, root, merges, jobs, notes):
+    history = Context.__new__(Context)
+    history.cli, history.side_tag, history._jobs, history._plan_groups = cli, side_tag, None, {}
+    api = cli.get_api_url()
+
+    def fetch(path):
+        try:
+            r = cli.http_request_raw("GET", api, path, timeout=60.0)
+            if r.status_code != 200:
+                return None
+            return r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    runs = {}
+    known = True
+    try:
+        built = history._side_tag_jobs()
+        plans = sorted({int(i["rpmbuild_plan_id"]) for items in built.values() for i in items
+                        if i.get("rpmbuild_plan_id") is not None})
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            list(pool.map(history._groups_of_plan, plans))
+        for name in built:
+            for arch in merges:
+                runs[(name, arch)] = history.build_history(name, arch, loose=True)
+    except (click.ClickException, httpx.HTTPError, SystemExit, ValueError, KeyError) as exc:
+        known = False
+        notes.append("build history of %s is unavailable (%s), bootstrap builds are judged from specs only"
+                     % (side_tag, getattr(exc, "message", None) or exc))
+    tmp, forms, alias = None, None, {}
+    if root is not None and root.is_dir():
+        tmp = tempfile.TemporaryDirectory(prefix="orbscli-plan-")
+        tool = P.Tooling(cli, root, cli._distro_macro_loads(root, Path(tmp.name)), CACHE,
+                         lua_dir=cli._distro_lua_dir(root, Path(tmp.name)))
+        arches = list(merges)
+        light = S.scan_all(root, P.list_spec_names(root), arches, jobs, tool.loads)
+        tool.macro_index = S.macro_index(root, light)
+        tool.brs_of = lambda name: light[name].brs.get("x86_64", ()) if name in light else ()
+        store = S.SpecStore(tool, light, arches)
+        alias = {entry.rpm_name: name for name, entry in light.items() if entry.rpm_name and entry.rpm_name != name}
+        repos = {}
+        for arch, merge in merges.items():
+            merge.stable_repo.base = True
+            repos[arch] = P.merge_repos([merge.stable_repo, merge.side_repo])
+        planner = P.Planner(tool, store, repos, arches, False, jobs)
+
+        def forms(source, arch, build):
+            name = source if source in store else alias.get(source)
+            if name is None or "bootstrap" not in (light[name].flags or ()):
+                return []
+            spec = store.load(name)
+            try:
+                return ST.full_only(planner, spec, arch, build)
+            except (P.PlanError, OSError, ValueError) as exc:
+                notes.append("cannot compare the bootstrap form of %s on %s: %s" % (name, arch, exc))
+                return []
+    elif not known:
+        raise click.ClickException("cannot check bootstrap builds: no build history and no spec root")
+    else:
+        notes.append("no spec root found, bootstrap builds are judged from build history only")
+
+    def runs_of(source, arch):
+        return runs.get((source, arch)) or runs.get((alias.get(source), arch)) or []
+
+    return (runs_of if known else None), (lambda run, build: ST.built_as_bootstrap(fetch, run, build)), forms, tmp
 
 
 def run_plan(planner, seeds):
@@ -1507,6 +1586,52 @@ def register(cli_group, cli):
             click.echo("%s: %s%s" % (name, " ".join(args), " (has switch)" if have else ""))
             if write:
                 P.write_switch(ctx.specs[name])
+
+    @grp_plan.command("sidetag-check")
+    @common
+    @click.option("--json", "as_json", is_flag=True, help="Print the report as JSON.")
+    @click.option("--preexisting", is_flag=True, help="Also list problems already present in the base repo.")
+    def cmd_sidetag_check(release, spec_root, repo_base, repo_branch, arch, side_tag, jobs, refresh, as_json,
+                          preexisting):
+        """Check a side tag for repository problems before it is merged."""
+        side_tag = infer_side_tag(cli, side_tag or "")
+        if not side_tag:
+            raise click.UsageError("Missing option '--side-tag'.")
+        repo_branch = repo_branch or "stable"
+        arches = _arches(arch)
+        urls = repo_urls(cli, repo_base, release, arches, repo_branch, side_tag)
+        if spec_root is not None and not Path(spec_root).expanduser().is_dir():
+            raise click.ClickException("Spec root is not a directory: " + str(spec_root))
+        root = Path(spec_root).expanduser().resolve() if spec_root else \
+            Path(__file__).resolve().parent.parent / "rpm-specfiles" / release
+        click.echo("Loading repository metadata for %s" % side_tag, err=True)
+        notes, findings, counts = [], [], {}
+        try:
+            with ThreadPoolExecutor(max_workers=len(arches)) as pool:
+                merges = dict(zip(arches, pool.map(
+                    lambda a: ST.load_merge(a, urls[a][0], urls[a][1], CACHE, refresh), arches)))
+            click.echo("Reading build history", err=True)
+            runs_of, confirm, forms, tmp = _boot_sources(cli, side_tag, root, merges, jobs, notes)
+            headers = ST.Headers(CACHE, refresh)
+            try:
+                for name, merge in merges.items():
+                    click.echo("Checking %s" % name, err=True)
+                    boots = ST.bootstrap_leftovers(merge, runs_of, confirm, forms, jobs)
+                    findings.extend(merge.run(headers, jobs, boots))
+                    counts[name] = (len(merge.applied), len(merge.after))
+            finally:
+                if tmp is not None:
+                    tmp.cleanup()
+        except (P.PlanError, OSError) as exc:
+            raise click.ClickException("side tag check failed: %s" % exc)
+        rows = ST.combine(findings)
+        if as_json:
+            click.echo(json.dumps(ST.report_json(release, side_tag, repo_branch, rows, counts, notes), indent=1))
+        else:
+            click.echo(ST.report(side_tag, repo_branch, rows, counts, notes, preexisting))
+        if any(not row.old for row in rows):
+            sys.exit(1)
+
 
 def _check_sources(cli, ctx, names, jobs):
     cache = CACHE / "sources" / "check"
