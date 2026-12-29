@@ -356,8 +356,39 @@ def _open_primary(blob, name, directory):
     return open(path, "rb"), None
 
 
-def parse_primary(stream):
+def _entries(fmt, kind, keep):
+    container = fmt.find("{%s}%s" % (_NS["r"], kind))
+    out = []
+    for entry in (container if container is not None else ()):
+        name = entry.get("name")
+        if not name:
+            continue
+        flag = _FLAGS.get(entry.get("flags") or "")
+        have = (entry.get("epoch") or "0", entry.get("ver") or "", entry.get("rel") or "") if flag else None
+        out.append((keep(name), flag, have))
+    return tuple(dict.fromkeys(out))
+
+
+def _record(element, fmt, name, evr, build, keep):
+    c = "{%s}" % _NS["c"]
+    r = "{%s}" % _NS["r"]
+    location = element.find(c + "location")
+    span = fmt.find(r + "header-range")
+    return {
+        "name": name, "arch": element.findtext(c + "arch") or "", "evr": evr, "build": build,
+        "id": element.findtext(c + "checksum") or "",
+        "href": location.get("href") if location is not None else "",
+        "span": (int(span.get("start") or 0), int(span.get("end") or 0)) if span is not None else (0, 0),
+        "provides": _entries(fmt, "provides", keep), "requires": _entries(fmt, "requires", keep),
+        "conflicts": _entries(fmt, "conflicts", keep), "obsoletes": _entries(fmt, "obsoletes", keep),
+        "files": tuple((path.text, path.get("type") or "") for path in fmt.findall(c + "file") if path.text),
+    }
+
+
+def parse_primary(stream, records=False):
     repo = Repo()
+    if records:
+        repo.records = []
     intern = {}
 
     def keep(value):
@@ -385,6 +416,8 @@ def parse_primary(stream):
             source = keep(found.group(1)) if found else name
             build = (source, found.group(2), found.group(3)) if found else (source, evr[1], evr[2])
             exact = build[1:] == evr[1:]
+            if records:
+                repo.records.append(_record(element, fmt, name, evr, keep(build), keep))
             if exact or build not in repo.builds:
                 repo.builds[build] = evr[0]
             repo.sources.setdefault(source, set()).add(evr)
@@ -449,18 +482,32 @@ def parse_primary(stream):
     return repo
 
 
-def load_repo(url, cache_dir, force=False):
+def repo_data(url, kind):
+    root = ET.fromstring(_fetch(url.rstrip("/") + "/repodata/repomd.xml"))
+    data = next((d for d in root.findall("m:data", _NS) if d.get("type") == kind), None)
+    if data is None:
+        raise PlanError("no %s metadata in %s" % (kind, url))
+    return data.find("m:location", _NS).get("href"), data.find("m:checksum", _NS).text
+
+
+def read_repo_data(url, href, parse):
+    with tempfile.TemporaryDirectory(prefix="orbscli-primary-") as folder:
+        stream, process = _open_primary(_fetch(url.rstrip("/") + "/" + href, 600), href, folder)
+        try:
+            return parse(stream)
+        finally:
+            stream.close()
+            if process is not None and process.wait():
+                raise PlanError("cannot decompress %s/%s" % (url.rstrip("/"), href))
+
+
+def load_repo(url, cache_dir, force=False, records=False):
     base = url.rstrip("/")
-    root = ET.fromstring(_fetch(base + "/repodata/repomd.xml"))
-    primary = next((d for d in root.findall("m:data", _NS) if d.get("type") == "primary"), None)
-    if primary is None:
-        raise PlanError("no primary metadata in " + url)
-    href = primary.find("m:location", _NS).get("href")
-    checksum = primary.find("m:checksum", _NS).text
-    cache = Path(cache_dir) / "repo"
+    href, checksum = repo_data(base, "primary")
+    cache = Path(cache_dir) / ("records" if records else "repo")
     cache.mkdir(parents=True, exist_ok=True)
     urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    stored = cache / ("r9s-" + urlhash + "-" + checksum[:32] + ".pickle")
+    stored = cache / (("p1-" if records else "r9s-") + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
@@ -469,14 +516,7 @@ def load_repo(url, cache_dir, force=False):
             stored.unlink(missing_ok=True)
     for old in cache.glob("*-" + urlhash + "-*.pickle"):
         old.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix="orbscli-primary-") as folder:
-        stream, process = _open_primary(_fetch(base + "/" + href, 600), href, folder)
-        try:
-            repo = parse_primary(stream)
-        finally:
-            stream.close()
-            if process is not None:
-                process.wait()
+    repo = read_repo_data(base, href, lambda stream: parse_primary(stream, records))
     temp = stored.with_suffix(".tmp")
     with open(temp, "wb") as handle:
         pickle.dump(repo, handle, protocol=5)
