@@ -2889,6 +2889,8 @@ def _repo_has_atom(atom: str, present: set[str]) -> bool:
     atom = _provide_atom(atom) or atom
     if atom in present:
         return True
+    if ".so." in atom and "(" in atom:
+        return False
     if atom.endswith("()"):
         base = atom[:-2]
         return (base + "()(64bit)") in present or (base + "()(32bit)") in present
@@ -4175,30 +4177,6 @@ def _ghc_stem_provider(atom: str) -> str | None:
     if m:
         return "ghc-" + m.group(1)
     return None
-
-
-def _soname_stem(atom: str) -> str | None:
-    base = atom.split("(", 1)[0]
-    i = base.find(".so")
-    if i == -1:
-        return None
-    return base[: i + 3]
-
-
-def _dso_family_in_repo(req: str, caps: set[str]) -> bool:
-    if "(" not in req or ".so" not in req:
-        return False
-    stem = _soname_stem(req)
-    if not stem:
-        return False
-    for cap in caps:
-        other = _soname_stem(cap)
-        if other == stem:
-            return True
-        base = cap.split("(", 1)[0]
-        if base == stem or base.startswith(stem + "."):
-            return True
-    return False
 
 
 def _yum_provider_rpms(atom: str, detail: "_RepoDetail") -> set[str]:
