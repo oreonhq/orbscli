@@ -73,6 +73,29 @@ class Published:
             for cap in used:
                 self.users[cap].add(source)
 
+        self.replaced = defaultdict(dict)
+        base = getattr(repo, "base_builds", ())
+        if base:
+            before = defaultdict(list)
+            for (source, ver, rel), epoch in getattr(repo, "builds", {}).items():
+                if (source, ver, rel) in base:
+                    before[source].append((str(epoch), ver, rel))
+            old = {s: (e[0] if len(e) == 1 else newest(e)) for s, e in before.items()}
+            old = {s: e for s, e in old.items() if e != self.latest.get(s)}
+            given_before = defaultdict(set)
+            for (source, ver, rel), _binary, _evr, given, _used in getattr(repo, "linked", ()):
+                if source in old and old[source][1:] == (ver, rel):
+                    given_before[source].update(given)
+            for source, caps in given_before.items():
+                now = set(self.provides.get(source, {}))
+                added = sorted(now - caps)
+                for cap in sorted(caps - now):
+                    lib, _ver, wide = split_cap(cap)
+                    same = [n for n in added if split_cap(n)[::2] == (lib, wide)]
+                    same = same or [n for n in added if split_cap(n)[2] == wide and _family(split_cap(n)[0]) == _family(lib)]
+                    if same:
+                        self.replaced[source][cap] = same[-1]
+
     def consumers(self, source, cap):
         return self.users.get(cap, set()) - {source}
 
@@ -577,9 +600,10 @@ def _family(name):
 
 
 class Change:
-    def __init__(self, provider, arch, cap, new, why, consumers):
+    def __init__(self, provider, arch, cap, new, why, consumers, built=False):
         self.provider, self.arch, self.cap, self.new, self.why = provider, arch, cap, new, why
         self.consumers = tuple(sorted(consumers))
+        self.built = built
 
 
 def digest_of(raw):
@@ -815,6 +839,16 @@ class Checker:
                 if state == REMOVED and not self.kept_elsewhere(cap, arch, name):
                     users = self.repos[arch].consumers(source, cap)
                     self.changes.append(Change(name, arch, cap, new, why, users))
+        for arch in self.arches:
+            repo = self.repos[arch]
+            for source, caps in sorted(repo.replaced.items()):
+                name = self.spec_for(source)
+                if name is None:
+                    continue
+                for cap, new in sorted(caps.items()):
+                    users = repo.consumers(source, cap)
+                    if users and not self.kept_elsewhere(cap, arch, name):
+                        self.changes.append(Change(name, arch, cap, new, "already built in the side tag", users, True))
         return self.changes
 
     def affected(self, name):
@@ -863,7 +897,7 @@ class Checker:
                     where[node] = i
         rows = {}
         for ch in self.changes:
-            if ch.provider not in where:
+            if ch.provider not in where or ch.built:
                 continue
             got = defaultdict(set)
             for source in ch.consumers:
