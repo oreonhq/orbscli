@@ -580,10 +580,21 @@ class Buildroots:
                                                                start=self._seen[bkey])
                         caps = {cap: g for g in hit for cap in g.caps}
                         done = set()
+                        own, hard = self.source(name), None
                         for b in seen:
                             pkg = state.get(b) or w.pkgs[b]
-                            if not pkg.links or pkg.source == self.source(name):
+                            if not pkg.links:
                                 continue
+                            via = seen
+                            if pkg.source == own:
+                                if not any(cap in caps for cap in pkg.links):
+                                    continue
+                                if hard is None:
+                                    hard = w.closure([r for _a, r in self.roots(name, arch, boot)], state, weak=False,
+                                                     start=w.closure(base_roots, state, weak=False))
+                                if b not in hard:
+                                    continue
+                                via = hard
                             for cap in sorted(pkg.links):
                                 g = caps.get(cap)
                                 if g is None or g.source == pkg.source or (pkg.source, id(g)) in done:
@@ -592,7 +603,7 @@ class Buildroots:
                                 trail, cur = [], b
                                 while cur is not None:
                                     trail.append(cur)
-                                    cur = seen[cur]
+                                    cur = via[cur]
                                 consumer = self.checker.spec_for(pkg.source) or pkg.source
                                 found.append(Finding(node, arch, g, b, consumer, trail, made.get(pkg.source)))
                                 found[-1].cap = cap
@@ -678,6 +689,8 @@ class Buildroots:
         g, c = f.group, f.consumer
         lead = [] if g.built or g.provider not in graph else [g.provider]
         out = []
+        if c == P.show(f.node):
+            return out
         boot = c + P.BOOT
         if boot in graph and f.made == boot and lead:
             out.append((boot, [(boot, p) for p in lead]))
@@ -851,7 +864,9 @@ class Buildroots:
         rows = {}
         for f in self.scan(layers):
             why = ""
-            if graph is not None:
+            if f.consumer == P.show(f.node):
+                why = "the published build of %s itself holds the old library in its buildroot, build a bootstrap of a package on that path without it first" % f.consumer
+            elif graph is not None:
                 if f.consumer not in graph:
                     why = "%s is not rebuilt in this chain, bump its Release and add it" % f.consumer
                 else:
