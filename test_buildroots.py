@@ -328,3 +328,49 @@ class Ordering(Case):
         layers = c.order_buildroots(self.planner, graph, {}, {("front#boot", "app"): 0})
         self.assertLess(where(layers)["front#boot"], where(layers)["app"])
         c.verify(layers)
+
+
+class OwnBuild(Case):
+    link = "libstale.so.1()(64bit)"
+
+    def setUp(self):
+        super().setUp()
+        self.spec("stale", brs=["icu-devel"])
+        self.spec("front", brs=["stale"], body="%oreon_bootstrap\n", flags=["bootstrap"])
+
+    def data(self, tool):
+        return merged([self.lib, self.libdev, tool, pkg("front", needs=[self.link]), pkg("stale", needs=[OLD], gives=[self.link])],
+                      [pkg("icu", gives=[NEW], version="2.0"), pkg("icu-devel", needs=["icu"], source="icu", version="2.0")])
+
+    def test_own_published_build_stops(self):
+        graph = {"stale": set()}
+        c = self.checker(self.data(pkg("tool", needs=["front"])), graph)
+        layers = c.order_buildroots(self.planner, graph, {})
+        with self.assertRaises(P.HardStop) as stop:
+            c.verify(layers)
+        text = str(stop.exception)
+        self.assertIn("tool -> front -> stale", text)
+        self.assertIn("the published build of stale itself", text)
+
+    def test_own_build_pulled_by_a_requirement(self):
+        self.spec("stale", brs=["icu-devel", "front"])
+        graph = {"stale": set()}
+        c = self.checker(self.data(pkg("tool")), graph)
+        layers = c.order_buildroots(self.planner, graph, {})
+        with self.assertRaises(P.HardStop):
+            c.verify(layers)
+
+    def test_weak_path_is_ignored(self):
+        graph = {"stale": set()}
+        c = self.checker(self.data(pkg("tool", recs=["front"])), graph)
+        c.verify(c.order_buildroots(self.planner, graph, {}))
+
+    def test_bootstrap_on_the_path(self):
+        self.planner.boot["front"] = []
+        graph = {"stale": set(), "front": {"stale"}}
+        c = self.checker(self.data(pkg("tool", needs=["front"])), graph)
+        layers = c.order_buildroots(self.planner, graph, {})
+        at = where(layers)
+        self.assertLess(at["front#boot"], at["stale"])
+        self.assertLess(at["stale"], at["front"])
+        c.verify(layers)
