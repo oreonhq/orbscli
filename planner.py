@@ -284,6 +284,7 @@ class Repo:
         self.sources = {}
         self.binaries = {}
         self.obsoletes = {}
+        self.obsoletes_evr = {}
         self.python = {}
         self.build_times = {}
         self.base = False
@@ -460,6 +461,9 @@ def parse_primary(stream, records=False):
                 for entry in gone.findall(tag("r", "entry")):
                     if entry.get("name"):
                         repo.obsoletes.setdefault(name, set()).add(keep(entry.get("name")))
+                ranged = _entries(fmt, "obsoletes", keep)
+                if ranged:
+                    repo.obsoletes_evr[(name, evr)] = list(ranged)
             needs = fmt.find(tag("r", "requires"))
             if needs is not None:
                 for entry in needs.findall(tag("r", "entry")):
@@ -521,7 +525,7 @@ def load_repo(url, cache_dir, force=False, records=False):
     cache = Path(cache_dir) / ("records" if records else "repo")
     cache.mkdir(parents=True, exist_ok=True)
     urlhash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    stored = cache / (("p2-" if records else "r10s-") + urlhash + "-" + checksum[:32] + ".pickle")
+    stored = cache / (("p3-" if records else "r11s-") + urlhash + "-" + checksum[:32] + ".pickle")
     if stored.is_file() and not force:
         try:
             with open(stored, "rb") as handle:
@@ -644,6 +648,7 @@ def merge_repos(repos):
         merged.builds.update(getattr(repo, "builds", {}))
         merged.linked.extend(getattr(repo, "linked", []))
         merged.owners.update(getattr(repo, "owners", {}))
+        merged.obsoletes_evr.update(getattr(repo, "obsoletes_evr", {}))
         merged.recommends.update(getattr(repo, "recommends", {}))
         merged.supplements.update(getattr(repo, "supplements", {}))
         if repo.base:
@@ -2367,18 +2372,129 @@ def _require_label(wanted, op, want):
     return wanted
 
 
-def _closure_pick(repo, entries, wanted):
-    names = {entry[2] for entry in entries if len(entry) > 2 and entry[2]}
-    if not names:
-        return None
-    pick = wanted if wanted in names else sorted(names)[0]
+_OBSOLETE_FMT = "%{NAME}\x1f[%{OBSOLETENAME}\x1c%{OBSOLETEFLAGS:depflags}\x1c%{OBSOLETEVERSION}\x1d]\x1e"
+
+
+def _newest(evrs):
+    evrs = list(evrs)
+    if len(evrs) < 2:
+        return evrs[0] if evrs else None
+    return max(evrs, key=functools.cmp_to_key(evr_compare))
+
+
+def obsoletes_holds(evr, op, want):
+    if not op or want is None:
+        return True
+    return evr is not None and op_holds(evr_compare(evr, want), op)
+
+
+def spec_obsoletes(tool, spec, arch):
+    path = getattr(spec, "path", "")
+    if tool is None or not path:
+        return []
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+        if not re.search(r"(?m)^\s*Obsoletes\s*(?:\([^)]*\))?\s*:", raw):
+            return []
+        text = tool.query(arch, Path(path), "binaries", _OBSOLETE_FMT)
+    except (PlanError, OSError, AttributeError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for row in text.split("\x1e"):
+        binary, _, rest = row.strip("\n").partition("\x1f")
+        for item in rest.split("\x1d"):
+            parts = item.strip("\n").split("\x1c")
+            if len(parts) == 3 and parts[0] and parts[0] != binary:
+                op = parts[1].strip() or None
+                out.append((binary, parts[0], op, evr_tuple(parts[2]) if op and parts[2].strip() else None))
+    return out
+
+
+class Obsoleted:
+    def __init__(self, repo):
+        self.repo = repo
+        self.gone = {}
+        table = getattr(repo, "obsoletes_evr", None) or {}
+        if not table:
+            return
+        evrs = getattr(repo, "evrs", {})
+        owners = getattr(repo, "owners", {})
+        builds = getattr(repo, "builds", {})
+        base = getattr(repo, "base_builds", None) or set()
+        times = getattr(repo, "build_times", {})
+        by_source = defaultdict(list)
+        for build, epoch in builds.items():
+            by_source[build[0]].append(((str(epoch), build[1], build[2]), build))
+        latest = {}
+
+        def current(key):
+            build = owners.get(key)
+            if build is None:
+                return True
+            source = build[0]
+            if source not in latest:
+                rows = by_source.get(source, ())
+                top = _newest(e for e, _b in rows)
+                latest[source] = {b for e, b in rows if e == top}
+            return not latest[source] or build in latest[source]
+
+        def rank(key):
+            build = owners.get(key)
+            source = build[0] if build else repo.binaries.get(key[0], key[0])
+            return (1 if base and build is not None and build not in base else 0,
+                    functools.cmp_to_key(evr_compare)(tuple(key[1])), times.get((source, key[1]), 0), key[0])
+
+        edges = defaultdict(set)
+        for key, items in table.items():
+            binary, evr = key
+            if not current(key) or _newest(evrs.get(binary) or (evr,)) != evr:
+                continue
+            for name, op, want in items:
+                if name == binary:
+                    continue
+                for have in evrs.get(name, ()):
+                    if obsoletes_holds(have, op, want):
+                        edges[(name, have)].add(key)
+        for target, by in edges.items():
+            for key in by:
+                if target in edges.get(key, ()) and rank(target) > rank(key):
+                    continue
+                self.gone.setdefault(target, set()).add(key)
+
+    def __contains__(self, key):
+        return key in self.gone
+
+
+def _closure_evr(repo, entries, pick):
     known = getattr(repo, "evrs", {}).get(pick) or set()
     exact = {tuple(entry[1]) for entry in entries
              if len(entry) > 2 and entry[2] == pick and entry[0] in ("=", "==") and entry[1] is not None}
     candidates = (exact & known) or exact or known
-    if not candidates:
-        return pick, None
-    return pick, max(candidates, key=functools.cmp_to_key(evr_compare))
+    return _newest(candidates)
+
+
+def _closure_pick(repo, entries, wanted, gone=(), replaced=None):
+    names = {entry[2] for entry in entries if len(entry) > 2 and entry[2]}
+    if not names:
+        return None
+    bare = _ISA.sub("", wanted)
+    if len(names) == 1 and replaced is None:
+        pick = next(iter(names))
+        return pick, _closure_evr(repo, entries, pick)
+    picks = [(name, _closure_evr(repo, entries, name)) for name in sorted(names)]
+    live = [item for item in picks if item not in gone and not (replaced and replaced(item))]
+    if not live:
+        if replaced and replaced(None):
+            return None
+        live = picks
+    for item in live:
+        if item[0] in (wanted, bare):
+            return item
+    best = live[0]
+    for item in live[1:]:
+        if evr_compare(item[1], best[1]) > 0:
+            best = item
+    return best
 
 
 def _closure_requires(repo, binary, evr):
@@ -2411,12 +2527,41 @@ def published_closure_failures(planner, layers, jobs=8):
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         reqs_by = dict(pool.map(evaluate, specs))
     memo = {}
+    tool = getattr(planner, "tool", None)
+    obsoleted, planned = {}, {}
+    for arch, repo in planner.repos.items():
+        if repo is None:
+            continue
+        obsoleted[arch] = Obsoleted(repo)
+        planned[arch] = defaultdict(list)
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            found = list(pool.map(lambda spec: (spec.name, spec_obsoletes(tool, spec, arch)), specs))
+        for name, items in found:
+            for _binary, target, op, want in items:
+                if target in getattr(repo, "evrs", {}):
+                    planned[arch][target].append((first[name], name, op, want))
+    picks = {}
+
+    def choose(arch, repo, wanted, op, want, entries, index):
+        key = (arch, wanted, op, want, index)
+        if key in picks:
+            return picks[key]
+        table = planned[arch]
+
+        def replaced(item):
+            if item is None:
+                return bool(planner.resolver.spec_providers(wanted, op, want) & {n for n, at in first.items() if at < index})
+            return any(at < index and obsoletes_holds(item[1], o, w) for at, _n, o, w in table.get(item[0], ()))
+
+        hit = any(len(e) > 2 and e[2] in table for e in entries)
+        picks[key] = _closure_pick(repo, entries, wanted, obsoleted[arch], replaced if hit else None)
+        return picks[key]
 
     def holes(arch, binary, index):
         key = (arch, binary, index)
-        before = {name for name, at in first.items() if at < index}
         if key in memo:
             return memo[key]
+        before = {name for name, at in first.items() if at < index}
         memo[key] = []
         repo = planner.repos[arch]
         found = []
@@ -2436,7 +2581,7 @@ def published_closure_failures(planner, layers, jobs=8):
                         continue
                     found.append((current, source, _require_label(wanted, op, want)))
                     continue
-                pick = _closure_pick(repo, entries, wanted)
+                pick = choose(arch, repo, wanted, op, want, entries, index)
                 if pick and pick not in visited:
                     visited.add(pick)
                     queue.append(pick)
@@ -2455,7 +2600,7 @@ def published_closure_failures(planner, layers, jobs=8):
                 if not text or text.startswith(("rpmlib(", "(")):
                     continue
                 wanted, op, want = split_atom(text)
-                pick = _closure_pick(repo, repo_entries(repo, wanted, op, want), wanted)
+                pick = choose(arch, repo, wanted, op, want, repo_entries(repo, wanted, op, want), index)
                 if not pick or first.get(repo.binaries.get(pick[0], pick[0]), index) < index:
                     continue
                 for current, source, label in holes(arch, pick, index):
