@@ -932,6 +932,7 @@ def register(cli_group, cli):
             unfinished = {name: why for name, why in unfinished.items() if name in seeds}
         planner.sonames = SN.Checker(ctx.tool, ctx.specs, ctx.repos, ctx.arches, kw["jobs"], ctx.say,
                                      add=bool(kw.get("add_soname_consumers")))
+        planner.sonames.unfinished = set(unfinished)
         plan = run_plan(planner, seeds)
         missing_lines = []
         requested_names = {P.show(name) for name in requested}

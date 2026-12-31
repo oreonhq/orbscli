@@ -930,7 +930,9 @@ class Checker:
         evr = self.specs.evr(name)[0]
         if evr is None:
             return name, "orphan"
-        return name, "fresh" if P.evr_compare(tuple(evr), self.repos[arch].latest[source]) > 0 else "stale"
+        if P.evr_compare(tuple(evr), self.repos[arch].latest[source]) > 0 or name in getattr(self, "unfinished", ()):
+            return name, "fresh"
+        return name, "stale"
 
     def additions(self, done=()):
         if not self.add:
