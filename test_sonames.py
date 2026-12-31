@@ -188,6 +188,13 @@ class Detection(Base):
         self.assertIn("without a Release bump: mesa", "\n".join(c.problems([["llvm"], ["lld-user", "clangd-user"]], {"mesa"})))
         self.assertIn("need a Release bump: mesa", "\n".join(c.problems([["llvm"], ["lld-user", "clangd-user"]])))
 
+    def test_published_bootstrap_awaits_full_build(self):
+        c = self.check(self.llvm("1"), ["llvm", "lld-user", "clangd-user"])
+        chain = [["llvm"], ["mesa", "lld-user", "clangd-user"]]
+        self.assertIn("without a Release bump: mesa", "\n".join(c.problems(chain, {"mesa"})))
+        c.unfinished = {"mesa"}
+        self.assertEqual(c.problems(chain, {"mesa"}), [])
+
     def test_opt_in_additions(self):
         c = self.check(self.llvm("1"), ["llvm"])
         self.assertEqual(c.additions(), [])
